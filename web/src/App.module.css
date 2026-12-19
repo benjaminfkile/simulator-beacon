@@ -155,7 +155,8 @@
 
 .controls {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  /* minmax(0, 1fr): a long option label must not widen its column past the card. */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: var(--sp-4);
 }
 
@@ -174,6 +175,9 @@
 
 .select {
   appearance: none;
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
   padding: var(--sp-3) var(--sp-4);
   border-radius: var(--radius-md);
   background: var(--color-surface-solid);
