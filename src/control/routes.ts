@@ -450,6 +450,9 @@ export async function buildControlServer(
       return sendJson(reply, 400, errBody("validation_failed", "body required"));
     }
     const patch: {
+      index?: number;
+      total?: number;
+      cycles?: number;
       year?: number | null;
       routeId?: number | null;
       speed?: Speed;
@@ -516,6 +519,17 @@ export async function buildControlServer(
     if (Object.keys(patch).length === 0) {
       const current = await opts.db.readFresh();
       return sendJson(reply, 200, buildStateBody(current, opts.instance));
+    }
+    // A new source on a run that is not going starts from its first point:
+    // the index, the total and the cycles belong to the source before it, so
+    // a Start that follows does not resume partway through another flight.
+    // While the run is going the worker makes the switch and the reset.
+    if (source) {
+      const current = await opts.db.readFresh();
+      const going = current.status === "running" || current.status === "loading";
+      if (!going && sourceKey(runSource(current)) !== sourceKey(source)) {
+        Object.assign(patch, { index: 0, total: 0, cycles: 0 });
+      }
     }
     const patched = await opts.db.update(patch);
     published();

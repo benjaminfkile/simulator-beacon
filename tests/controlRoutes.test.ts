@@ -1009,6 +1009,17 @@ describe("control API recordings (simulator-beacon.md 5)", () => {
     await server.close();
   });
 
+  it("PATCH /control/run with a new source on a stopped run resets index, total and cycles; the same source keeps them", async () => {
+    const db = makeFakeDb({ status: "stopped", year: 2025, index: 3, total: 4, cycles: 2 });
+    const server = await buildServer(db, makeRecordingCache());
+    const token = await adminToken();
+    const same = await inject(server, "PATCH", "/control/run", token, { year: 2025 });
+    expect(same.json().run).toMatchObject({ year: 2025, index: 3, total: 4, cycles: 2 });
+    const other = await inject(server, "PATCH", "/control/run", token, { routeId: 7 });
+    expect(other.json().run).toMatchObject({ year: null, routeId: 7, index: 0, total: 0, cycles: 0 });
+    await server.close();
+  });
+
   it("PATCH /control/run refuses year and routeId together, and an unknown routeId", async () => {
     const db = makeFakeDb({ status: "running", year: 2025 });
     const server = await buildServer(db, makeRecordingCache());
