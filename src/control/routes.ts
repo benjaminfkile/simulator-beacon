@@ -2,9 +2,12 @@
 // simulator-beacon.md 2. Fastify serves both surfaces on the same port; CORS
 // is opened for the exact origins in SIM_CORS_ORIGINS.
 //
-// The API only ever writes the run; it never talks to the hub or the
-// scheduler directly. The leader's worker (see src/worker.ts) reads the run
-// on its 250 ms tick and acts on the transitions.
+// The API writes the run and, after each write succeeds, calls `publish`
+// once before it answers (src/control/hints.ts: a `changed` hint on the
+// service's control channel, or in the forced-leader local recipe the node's
+// own hint handlers). The leader's worker (src/worker.ts) reloads the run on
+// the hint and acts on the transitions. Reads go through `readFresh`, which
+// reloads the node's copy when it is older than 1000 ms or stale.
 
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import cors from "@fastify/cors";
@@ -32,6 +35,9 @@ export interface ControlRoutesOptions {
   probe: () => HealthProbe;
   buildBeaconState: () => Record<string, unknown>;
   instance: string | null;
+  // Called once after every successful write of the run, with the document
+  // version the write produced.
+  publish?: (stateVersion: number | null) => void;
   now?: () => number;
   logger?: boolean | object;
 }
@@ -64,6 +70,18 @@ async function requireAdmin(
   return result.principal;
 }
 
+// How long the leader state counts as fresh: 10 s while the run is going
+// (the leader writes it about once a second), 45 s while it is idle (the
+// leader writes it once per 15 s heartbeat).
+export const LEADER_FRESH_GOING_MS = 10_000;
+export const LEADER_FRESH_IDLE_MS = 45_000;
+
+function leaderFreshMs(status: SimRun["status"]): number {
+  return status === "running" || status === "loading"
+    ? LEADER_FRESH_GOING_MS
+    : LEADER_FRESH_IDLE_MS;
+}
+
 function buildStateBody(row: SimRun, instance: string | null) {
   const leaderState =
     row.leaderState && typeof row.leaderState === "object"
@@ -84,7 +102,8 @@ function buildStateBody(row: SimRun, instance: string | null) {
       }
     : null;
   const leaderAtMs = row.leaderAt ? Date.parse(row.leaderAt) : NaN;
-  const fresh = Number.isFinite(leaderAtMs) && Date.now() - leaderAtMs <= 10_000;
+  const fresh =
+    Number.isFinite(leaderAtMs) && Date.now() - leaderAtMs <= leaderFreshMs(row.status);
   // Live index/cycles/nextFixInMs come from the leader state when fresh so
   // GET /control/state follows the scheduler within a second; else they fall
   // back to the run (the `index` the leader persists about once a second,
@@ -127,6 +146,15 @@ export async function buildControlServer(
 ): Promise<FastifyInstance> {
   const app = Fastify({ logger: opts.logger ?? false, disableRequestLogging: true });
 
+  // After a write of the run succeeded: one hint, never thrown.
+  function published(): void {
+    try {
+      opts.publish?.(opts.db.version());
+    } catch {
+      // A hint is best effort; the heartbeat's stateVersion is the net.
+    }
+  }
+
   // Fastify's default JSON parser rejects an empty body with 400. The stop
   // and restart endpoints take no body but a real browser fetch may still
   // send `Content-Type: application/json`; accept an empty payload as no
@@ -162,7 +190,7 @@ export async function buildControlServer(
 
   app.get("/control/state", async (req, reply) => {
     if (!(await requireAdmin(opts.auth, req as ControlRequest, reply))) return reply;
-    const row = await opts.db.read();
+    const row = await opts.db.readFresh();
     return sendJson(reply, 200, buildStateBody(row, opts.instance));
   });
 
@@ -250,7 +278,7 @@ export async function buildControlServer(
     }
     // Reject when a run is already active (loading or running); a stopped or
     // failed row is fair game.
-    const current = await opts.db.read();
+    const current = await opts.db.readFresh();
     if (current.status === "loading" || current.status === "running") {
       return sendJson(reply, 409, errBody("already_running", "a run is already active"));
     }
@@ -293,16 +321,18 @@ export async function buildControlServer(
       lastError: null,
       requestedBy: principal.email ?? principal.username ?? principal.sub,
     });
+    published();
     return sendJson(reply, 200, buildStateBody(patched, opts.instance));
   });
 
   app.post("/control/stop", async (req, reply) => {
     if (!(await requireAdmin(opts.auth, req as ControlRequest, reply))) return reply;
-    const current = await opts.db.read();
+    const current = await opts.db.readFresh();
     const patched = await opts.db.update({
       status: "stopped",
       index: current.index,
     });
+    published();
     return sendJson(reply, 200, buildStateBody(patched, opts.instance));
   });
 
@@ -383,24 +413,25 @@ export async function buildControlServer(
     // meaningless. Read the run before writing so we can 409 without touching
     // the seek columns.
     if (indexRequested) {
-      const current = await opts.db.read();
+      const current = await opts.db.readFresh();
       if (current.year == null) {
         return sendJson(reply, 409, errBody("no_run", "no year to seek in"));
       }
     }
     // No fields to patch: return the current row without touching it.
     if (Object.keys(patch).length === 0) {
-      const current = await opts.db.read();
+      const current = await opts.db.readFresh();
       return sendJson(reply, 200, buildStateBody(current, opts.instance));
     }
     const patched = await opts.db.update(patch);
+    published();
     return sendJson(reply, 200, buildStateBody(patched, opts.instance));
   });
 
   app.post("/control/restart", async (req, reply) => {
     const principal = await requireAdmin(opts.auth, req as ControlRequest, reply);
     if (!principal) return reply;
-    const current = await opts.db.read();
+    const current = await opts.db.readFresh();
     if (current.year == null) {
       return sendJson(reply, 409, errBody("no_run", "no year to restart"));
     }
@@ -411,6 +442,7 @@ export async function buildControlServer(
       lastError: null,
       requestedBy: principal.email ?? principal.username ?? principal.sub,
     });
+    published();
     return sendJson(reply, 200, buildStateBody(patched, opts.instance));
   });
 

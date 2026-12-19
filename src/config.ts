@@ -8,6 +8,9 @@ export interface Config {
   beaconKey: string;
   hubUrl: string;
   ingestChannel: string;
+  // `<this service's manifest name>:control`, the hub channel the control
+  // routes publish their hints on and every node joins.
+  controlChannel: string;
   gatewayInternalUrl: string;
   cognitoIssuer: string;
   cognitoClientIds: string[];
@@ -15,8 +18,10 @@ export interface Config {
   corsOrigins: string[];
   logLevel: string;
   forceLeader: boolean;
-  // Required only when forceLeader is false, a forced leader never polls
-  // /internal/leader, and the local recipe runs without a gateway.
+  // Authenticates GET /internal/leader and POST /internal/publish. Required
+  // only when forceLeader is false: a forced leader never polls
+  // /internal/leader and skips publishing, and the local recipe runs without
+  // a gateway.
   gatewayRealtimeToken: string | null;
 }
 
@@ -34,6 +39,7 @@ const REQUIRED_KEYS = [
   "SIM_BEACON_KEY",
   "SIM_HUB_URL",
   "SIM_INGEST_CHANNEL",
+  "SIM_CONTROL_CHANNEL",
   "SIM_GATEWAY_INTERNAL_URL",
   "SIM_COGNITO_ISSUER",
   "SIM_COGNITO_CLIENT_IDS",
@@ -99,6 +105,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (isNonEmpty(env.SIM_INGEST_CHANNEL) && !env.SIM_INGEST_CHANNEL.includes(":"))
     bad.push("SIM_INGEST_CHANNEL");
 
+  if (isNonEmpty(env.SIM_CONTROL_CHANNEL) && !env.SIM_CONTROL_CHANNEL.includes(":"))
+    bad.push("SIM_CONTROL_CHANNEL");
+
   let cognitoClientIds: string[] = [];
   if (isNonEmpty(env.SIM_COGNITO_CLIENT_IDS)) {
     cognitoClientIds = splitCsv(env.SIM_COGNITO_CLIENT_IDS);
@@ -133,9 +142,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // SIM_FORCE_LEADER is a local-only override and is refused when SIM_ENV is prod.
   if (envValue === "prod" && forceLeader) bad.push("SIM_FORCE_LEADER");
 
-  // GATEWAY_REALTIME_TOKEN is only used to authenticate GET /internal/leader.
-  // A forced leader never polls that endpoint, so the token is optional in that
-  // mode; every other run requires it.
+  // GATEWAY_REALTIME_TOKEN authenticates GET /internal/leader and
+  // POST /internal/publish. A forced leader never polls the first and skips
+  // the second, so the token is optional in that mode; every other run
+  // requires it.
   if (!forceLeader && !isNonEmpty(env.GATEWAY_REALTIME_TOKEN))
     bad.push("GATEWAY_REALTIME_TOKEN");
 
@@ -154,6 +164,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     beaconKey: env.SIM_BEACON_KEY!,
     hubUrl: env.SIM_HUB_URL!,
     ingestChannel: env.SIM_INGEST_CHANNEL!,
+    controlChannel: env.SIM_CONTROL_CHANNEL!,
     gatewayInternalUrl: env.SIM_GATEWAY_INTERNAL_URL!.replace(/\/$/, ""),
     cognitoIssuer: env.SIM_COGNITO_ISSUER!,
     cognitoClientIds,

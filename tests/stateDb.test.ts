@@ -210,32 +210,103 @@ describe("createStateDb (simulator-beacon.md 6)", () => {
     expect(doc(rest).run).toMatchObject({ seekTo: 40 });
   });
 
-  it("reads within 250 ms share one fetch", async () => {
+  it("read never reloads a copy that is not stale, whatever its age", async () => {
     const clock = makeClock();
     const rest = createFakeRest(clock.now);
     const db = makeNode(rest, clock);
     await db.init();
     const afterInit = gets(rest);
-    clock.ms += 100;
-    await db.read();
-    await db.read();
+    for (let i = 0; i < 10; i++) {
+      clock.ms += 60_000;
+      await db.read();
+    }
     expect(gets(rest)).toBe(afterInit);
-    clock.ms += 200;
-    // The copy is 300 ms old: concurrent reads wait on one reload.
-    await Promise.all([db.read(), db.read(), db.read()]);
-    expect(gets(rest)).toBe(afterInit + 1);
-    clock.ms += 249;
-    await db.read();
-    expect(gets(rest)).toBe(afterInit + 1);
   });
 
-  it("a 429 on a reload keeps the last copy", async () => {
+  it("a hint marks the copy stale and the next read reloads once", async () => {
+    const clock = makeClock();
+    const rest = createFakeRest(clock.now);
+    const db = makeNode(rest, clock);
+    const other = makeNode(rest, clock);
+    await db.init();
+    await other.init();
+    await other.update({ status: "loading", year: 2025 });
+    const before = gets(rest);
+    expect(await db.read()).toMatchObject({ status: "stopped" });
+    db.markStale();
+    // Concurrent reads wait on one reload.
+    const seen = await Promise.all([db.read(), db.read(), db.read()]);
+    expect(seen.map((r) => r.status)).toEqual(["loading", "loading", "loading"]);
+    expect(gets(rest)).toBe(before + 1);
+    await db.read();
+    expect(gets(rest)).toBe(before + 1);
+    expect(db.version()).toBe(rest.stateVersion);
+  });
+
+  it("readFresh reloads a copy older than 1000 ms and shares it otherwise", async () => {
+    const clock = makeClock();
+    const rest = createFakeRest(clock.now);
+    const db = makeNode(rest, clock);
+    await db.init();
+    const afterInit = gets(rest);
+    clock.ms += 999;
+    await db.readFresh();
+    await db.readFresh();
+    expect(gets(rest)).toBe(afterInit);
+    clock.ms += 1;
+    await Promise.all([db.readFresh(), db.readFresh()]);
+    expect(gets(rest)).toBe(afterInit + 1);
+    clock.ms += 500;
+    await db.readFresh();
+    expect(gets(rest)).toBe(afterInit + 1);
+    // A stale copy reloads whatever its age.
+    db.markStale();
+    await db.readFresh();
+    expect(gets(rest)).toBe(afterInit + 2);
+  });
+
+  it("counts the reads and writes this node makes", async () => {
+    const clock = makeClock();
+    const rest = createFakeRest(clock.now);
+    const db = makeNode(rest, clock);
+    expect(db.stats()).toEqual({ stateReads: 0, stateWrites: 0 });
+    await db.init();
+    expect(db.stats()).toEqual({ stateReads: 1, stateWrites: 1 });
+    await db.update({ speed: 5 });
+    await db.writeLeaderState({ a: 1 });
+    await db.read();
+    expect(db.stats()).toEqual({ stateReads: 1, stateWrites: 3 });
+    db.markStale();
+    await db.read();
+    clock.ms += 1000;
+    await db.readFresh();
+    expect(db.stats()).toEqual({ stateReads: 3, stateWrites: 3 });
+    expect(db.stats().stateReads).toBe(gets(rest));
+    expect(db.stats().stateWrites).toBe(puts(rest));
+  });
+
+  it("a write that met a conflict leaves the copy stale", async () => {
+    const clock = makeClock();
+    const rest = createFakeRest(clock.now);
+    const leader = makeNode(rest, clock);
+    const follower = makeNode(rest, clock);
+    await leader.init();
+    await leader.update({ status: "running", year: 2025, seekTo: 12 });
+    await follower.init();
+    await follower.update({ seekTo: 40 });
+    await leader.clearSeekAndSetIndex(12);
+    const before = gets(rest);
+    await leader.read();
+    expect(gets(rest)).toBe(before + 1);
+  });
+
+  it("a 429 on a reload keeps the last copy and holds off the next reload for 1000 ms", async () => {
     const clock = makeClock();
     const rest = createFakeRest(clock.now);
     const db = makeNode(rest, clock);
     await db.init();
     await db.update({ year: 2025 });
-    clock.ms += 300;
+    db.markStale();
     rest.nextStateError({
       ok: false,
       status: 429,
@@ -244,7 +315,15 @@ describe("createStateDb (simulator-beacon.md 6)", () => {
       requestId: null,
       serverTime: null,
     });
+    const before = gets(rest);
     expect(await db.read()).toMatchObject({ year: 2025 });
+    expect(gets(rest)).toBe(before + 1);
+    clock.ms += 999;
+    await db.read();
+    expect(gets(rest)).toBe(before + 1);
+    clock.ms += 1;
+    await db.read();
+    expect(gets(rest)).toBe(before + 2);
   });
 
   it("a 429 on a write rejects and the next write lands", async () => {

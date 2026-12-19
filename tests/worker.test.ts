@@ -9,7 +9,14 @@ import type { Db, RunProgress, SimRun, SimRunUpdate } from "../src/runStore.js";
 import type { FlightsCache } from "../src/flights/cache.js";
 import type { LocationRow } from "../src/flights/api.js";
 import { ApiError } from "../src/flights/api.js";
-import { createFakeRest, createStateStore, type FakeRest } from "beacon-library";
+import {
+  createBeaconState,
+  createFakeRest,
+  createStateStore,
+  startHeartbeatLoop,
+  type BeaconState,
+  type FakeRest,
+} from "beacon-library";
 import { createStateDb, emptyDocument, type SimDocument } from "../src/stateDb.js";
 
 interface FakeDbHandle extends Db {
@@ -49,6 +56,12 @@ function makeDb(initial: Partial<SimRun> = {}): FakeDbHandle {
   };
   const db: Db = {
     async init() {},
+    async readFresh() {
+      return this.read();
+    },
+    markStale() {},
+    version: () => null,
+    stats: () => ({ stateReads: 0, stateWrites: 0 }),
     async read() {
       return { ...state.row };
     },
@@ -470,38 +483,39 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
     await worker.stop();
   });
 
-  it("writes leader_state on every fourth tick (about once a second at tickMs=250)", async () => {
+  it("while stopped writes leader_state only once after each heartbeat answer", async () => {
     const db = makeDb({ status: "stopped" });
     const cache = makeCache([]);
     const stub = makeSyncScheduler();
+    let hb: { receivedAt: string; stateVersion: number | null } | null = {
+      receivedAt: "2026-12-19T12:00:00.000Z",
+      stateVersion: null,
+    };
     let build = 0;
     const worker = startWorker({
       db,
       cache,
+      lastHeartbeat: () => hb,
       buildLeaderState: () => ({ tick: ++build }),
       onEmit: () => undefined,
       onStop: () => undefined,
       tickMs: 60_000,
       startScheduler: stub.runningFactory,
     });
+    // The answer seen before the worker started does not count; ticks alone
+    // write nothing.
+    for (let i = 0; i < 12; i++) await worker.tick();
+    expect(db.leaderWrites.length).toBe(0);
+    // A new heartbeat answer: one write on the next tick, none after.
+    hb = { receivedAt: "2026-12-19T12:00:15.000Z", stateVersion: null };
     await worker.tick();
+    expect(db.leaderWrites.length).toBe(1);
+    for (let i = 0; i < 8; i++) await worker.tick();
+    expect(db.leaderWrites.length).toBe(1);
+    hb = { receivedAt: "2026-12-19T12:00:30.000Z", stateVersion: null };
     await worker.tick();
-    await worker.tick();
-    // Three ticks: no leader_state write yet (persist every 4th).
-    expect(db.row.leaderAt).toBeNull();
-    await worker.tick();
-    // The fourth tick writes it.
-    expect(db.row.leaderAt).not.toBeNull();
-    expect(build).toBeGreaterThanOrEqual(1);
-    const buildAfterFour = build;
-    // Three more ticks: still the same write.
-    await worker.tick();
-    await worker.tick();
-    await worker.tick();
-    expect(build).toBe(buildAfterFour);
-    // The eighth tick writes again.
-    await worker.tick();
-    expect(build).toBe(buildAfterFour + 1);
+    expect(db.leaderWrites.length).toBe(2);
+    expect(build).toBe(2);
     await worker.stop();
   });
 
@@ -726,6 +740,10 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
     // seek_to cleared and index persisted.
     expect(db.row.seekTo).toBeNull();
     expect(db.row.index).toBe(12);
+    // An idle run writes the leader state at once after a seek it acted on.
+    expect(db.leaderWrites.length).toBe(1);
+    await worker.tick();
+    expect(db.leaderWrites.length).toBe(1);
     await worker.stop();
   });
 
@@ -1380,7 +1398,7 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
     }
   });
 
-  it("the 60 s year check fails a stopped run whose year vanished", async () => {
+  it("the year check does not run while the run is stopped", async () => {
     vi.useFakeTimers();
     try {
       const db = makeDb({ status: "stopped", year: 2025, speed: 20, index: 3 });
@@ -1395,12 +1413,10 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
         onStop: () => undefined,
         startScheduler: stub.runningFactory,
       });
-      await vi.advanceTimersByTimeAsync(59_750);
+      await vi.advanceTimersByTimeAsync(180_000);
       expect(cache.hasYearCalls).toBe(0);
-      await vi.advanceTimersByTimeAsync(500);
-      expect(cache.hasYearCalls).toBe(1);
-      expect(db.row.status).toBe("failed");
-      expect(db.row.lastError).toBe("no event for year 2025");
+      expect(db.row.status).toBe("stopped");
+      expect(db.row.lastError).toBeNull();
       await worker.stop();
     } finally {
       vi.useRealTimers();
@@ -1522,6 +1538,166 @@ describe("worker over the beacon state document (simulator-beacon.md 2 and 6)", 
       expect((rest.state as SimDocument).run!.index).toBeGreaterThan(resumeAt);
       expect((rest.state as SimDocument).leader?.state).toMatchObject({ node: "b" });
       await workerB.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("worker reads and writes over the state document (simulator-beacon.md 2 and 6)", () => {
+  const silent = { info: () => undefined, warn: () => undefined, error: () => undefined };
+  const T0 = Date.parse("2026-12-19T12:00:00.000Z");
+
+  function nodeDb(rest: FakeRest): Db {
+    const store = createStateStore<SimDocument>({ rest, log: silent, empty: emptyDocument });
+    return createStateDb({ store });
+  }
+
+  function gets(rest: FakeRest): number {
+    return rest.stateCalls.filter((c) => c.method === "get").length;
+  }
+
+  function puts(rest: FakeRest): number {
+    return rest.stateCalls.filter((c) => c.method === "put").length;
+  }
+
+  // The library's heartbeat loop over the fake REST client, every 15 s; each
+  // answer carries the document's version at the time it is answered.
+  function heartbeats(rest: FakeRest): { state: BeaconState; stop: () => void } {
+    const state = createBeaconState();
+    for (let i = 1; i <= 20; i++) {
+      rest.nextHeartbeat({
+        ok: true,
+        status: 200,
+        receivedAt: new Date(T0 + i * 15_000).toISOString(),
+        liveEventId: null,
+        isActive: true,
+        serverTime: new Date(T0 + i * 15_000).toISOString(),
+        tSendMs: 0,
+        tReceiveMs: 0,
+      });
+    }
+    const loop = startHeartbeatLoop({ state, rest, intervalMs: 15_000 });
+    return { state, stop: () => loop.stop() };
+  }
+
+  async function setup(run: Partial<SimDocument["run"]> & object, persistEvery?: number) {
+    const rest = createFakeRest(() => Date.now());
+    const db = nodeDb(rest);
+    await db.init();
+    if (Object.keys(run).length > 0) await db.update(run);
+    const hb = heartbeats(rest);
+    const emits: number[] = [];
+    const worker = startWorker({
+      db,
+      cache: makeCache(makePoints(4000)),
+      lastHeartbeat: () => hb.state.lastHeartbeat,
+      buildLeaderState: () => ({ node: "leader" }),
+      onEmit: (fix) => emits.push(fix.point.seq - 1),
+      onStop: () => undefined,
+      ...(persistEvery != null ? { persistLeaderStateEveryTicks: persistEvery } : {}),
+    });
+    return { rest, db, hb, worker, emits };
+  }
+
+  it("60 s stopped with no hint and no control request makes no read and at most five writes", async () => {
+    vi.useFakeTimers({ now: T0 });
+    try {
+      const { rest, db, hb, worker } = await setup({});
+      // The first tick of a worker that just started reads the document once.
+      await vi.advanceTimersByTimeAsync(250);
+      const g = gets(rest);
+      const p = puts(rest);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(gets(rest) - g).toBe(0);
+      expect(puts(rest) - p).toBeLessThanOrEqual(5);
+      // One leader state write per heartbeat answer.
+      expect(puts(rest) - p).toBe(4);
+      expect((rest.state as SimDocument).leader?.state).toMatchObject({ node: "leader" });
+      expect(db.stats().stateWrites).toBe(puts(rest));
+      expect(db.stats().stateReads).toBe(gets(rest));
+      await worker.stop();
+      hb.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("60 s running with no hint makes no read and at most 61 writes", async () => {
+    vi.useFakeTimers({ now: T0 });
+    try {
+      const { rest, hb, worker, emits } = await setup({ status: "loading", year: 2025, speed: 1 });
+      await vi.advanceTimersByTimeAsync(250);
+      expect((rest.state as SimDocument).run?.status).toBe("running");
+      const g = gets(rest);
+      const p = puts(rest);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(gets(rest) - g).toBe(0);
+      expect(puts(rest) - p).toBeLessThanOrEqual(61);
+      expect(puts(rest) - p).toBeGreaterThanOrEqual(55);
+      // The replay kept going: a fix a second at speed 1.
+      expect(emits.length).toBeGreaterThanOrEqual(60);
+      await worker.stop();
+      hb.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a Stop written by another node and its hint stop the run on the tick the hint runs", async () => {
+    vi.useFakeTimers({ now: T0 });
+    try {
+      const { rest, hb, worker, emits } = await setup({ status: "loading", year: 2025, speed: 1 });
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(worker.runningStatus()).toBe("running");
+      const other = nodeDb(rest);
+      await other.init();
+      await other.update({ status: "stopped" });
+      // No time passes: the hint runs the tick itself.
+      worker.hint();
+      await worker.tick();
+      expect(worker.runningStatus()).toBe("stopped");
+      const sent = emits.length;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(emits.length).toBe(sent);
+      expect((rest.state as SimDocument).run?.status).toBe("stopped");
+      await worker.stop();
+      hb.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the same Stop with no hint stops the run after the next heartbeat answer carries the new stateVersion", async () => {
+    vi.useFakeTimers({ now: T0 });
+    try {
+      // No cadence writes in this window: a leader write would meet the
+      // conflict and carry the Stop on its own.
+      const { rest, hb, worker, emits } = await setup(
+        { status: "loading", year: 2025, speed: 1 },
+        100_000,
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(worker.runningStatus()).toBe("running");
+      const other = nodeDb(rest);
+      await other.init();
+      await other.update({ status: "stopped" });
+      const g = gets(rest);
+      // Until the heartbeat at 15 s the worker runs on its copy.
+      await vi.advanceTimersByTimeAsync(13_500);
+      expect(worker.runningStatus()).toBe("running");
+      expect(gets(rest)).toBe(g);
+      // The answer at 15 s carries the newer version: the next tick reloads
+      // once and stops.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(hb.state.lastHeartbeat?.stateVersion).toBe(rest.stateVersion - 1);
+      expect(worker.runningStatus()).toBe("stopped");
+      expect(gets(rest)).toBe(g + 1);
+      const sent = emits.length;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(emits.length).toBe(sent);
+      await worker.stop();
+      hb.stop();
     } finally {
       vi.useRealTimers();
     }

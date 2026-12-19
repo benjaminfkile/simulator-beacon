@@ -2,30 +2,39 @@
 // its tick, acts on `status` changes, feeds the scheduler's fixes into the
 // beacon core, and persists progress: the leader state together with the
 // run's `index` (the resume point) and `lastFixAt`, in one document write
-// about once a second.
+// about once a second while the run is going.
 //
-// The tick is 250 ms (simulator-beacon.md 2), so a control change lands within
-// a quarter second; the leader state is written on every fourth tick (about
-// once a second) and immediately after a status change the worker made. The
-// read on each tick answers from the node's copy of the state document,
-// reloaded when it is older than 250 ms.
+// The tick is 250 ms and runs in memory: it reads the node's copy of the
+// state document, which the state db reloads from the API only when the copy
+// is stale. The copy becomes stale when a hub hint arrives (`hint()`, which
+// also runs the tick at once, so a control change lands on the hint), when
+// the newest heartbeat answer carries a `stateVersion` newer than the copy's
+// (checked in memory on each tick, the net under a lost hint: a change lands
+// within one heartbeat), when the worker starts, and after a write that met
+// a conflict.
+//
+// Leader state writes: while the run is `running` or `loading`, on every
+// fourth tick (about once a second) and at once after a status change the
+// worker made. While it is `stopped` or `failed`, once after each heartbeat
+// answer, at once after a status change the worker made, and at once after
+// the worker acted on a seek (a peek, a dropped seek), and at no other time.
 //
 // Every scheduler callback is wrapped so an exception is logged and never
 // escapes. A Stop can land while an end-of-run write is in flight, so handlers
 // capture the active run at the top and return when it has changed after any
 // await.
 //
-// While a run is running, or stopped with a year on the run, the worker asks
-// the cache at most once every 60 s whether `GET /admin/events` still holds an
-// event for the run's year. The check runs beside the tick, never inside it;
-// when the year is gone the next tick fails the run with `no event for year
-// <year>`. A failed check changes nothing and is tried again at the next 60 s
-// mark (simulator-beacon.md 4).
+// While a run is running, the worker asks the cache at most once every 60 s
+// whether `GET /admin/events` still holds an event for the run's year. The
+// check runs beside the tick, never inside it; when the year is gone the next
+// tick fails the run with `no event for year <year>`. A failed check changes
+// nothing and is tried again at the next 60 s mark (simulator-beacon.md 4).
+// A stopped run is checked by the guard `POST /control/start` has.
 //
 // The worker is deliberately independent of the HTTP server: the control API
-// writes the run; the worker sees the change on its next tick. A node that
-// loses leadership stops the worker within one tick, and the new leader
-// resumes from the persisted `index`.
+// writes the run and publishes a hint; the worker sees the change on the
+// hint's tick. A node that loses leadership stops the worker, and the new
+// leader resumes from the persisted `index`.
 
 import type { Db, SimRun, SimRunStatus } from "./runStore.js";
 import type { FlightsCache } from "./flights/cache.js";
@@ -50,8 +59,17 @@ export interface WorkerLogger {
   error: (obj: Record<string, unknown>, msg: string) => void;
 }
 
+// What the worker needs of the newest heartbeat answer
+// (`beacon.state.lastHeartbeat`).
+export interface HeartbeatSeen {
+  receivedAt: string;
+  stateVersion: number | null;
+}
+
 export interface WorkerOptions {
   db: Db;
+  // The newest heartbeat answer, read in memory on each tick.
+  lastHeartbeat?: () => HeartbeatSeen | null;
   cache: FlightsCache;
   buildLeaderState: () => Record<string, unknown>;
   onEmit: (fix: WorkerEmit) => void;
@@ -67,6 +85,9 @@ export interface WorkerOptions {
 export interface WorkerHandle {
   stop(): Promise<void>;
   tick(): Promise<void>;
+  // A hub hint: the copy is stale and the tick runs at once (or again right
+  // after the one in flight).
+  hint(): void;
   runningStatus(): SimRunStatus | null;
   currentIndex(): number;
   currentTotal(): number;
@@ -152,6 +173,14 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
   let yearCheckAt = now();
   let yearCheckInFlight = false;
   let goneYear: number | null = null;
+  // The heartbeat answer last seen, and whether a newer one arrived since the
+  // last idle leader state write was considered.
+  let seenHeartbeatAt: string | null = opts.lastHeartbeat?.()?.receivedAt ?? null;
+  let heartbeatAnswered = false;
+  // A hint that arrived while a tick was in flight runs one more tick.
+  let rerun = false;
+  // A node that just became leader reads the document on its first tick.
+  opts.db.markStale();
 
   function resetLoadRetry(): void {
     pendingRetryAt = null;
@@ -411,9 +440,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
 
   function maybeCheckYear(row: SimRun): void {
     if (yearCheckInFlight || row.year == null) return;
-    const eligible =
-      (row.status === "running" && active != null) || row.status === "stopped";
-    if (!eligible) return;
+    if (row.status !== "running" || active == null) return;
     if (now() - yearCheckAt < YEAR_CHECK_INTERVAL_MS) return;
     const year = row.year;
     yearCheckAt = now();
@@ -527,10 +554,32 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     return true;
   }
 
+  // The heartbeat net, in memory: a newer answer is noted for the idle write,
+  // and a `stateVersion` newer than the copy's marks the copy stale.
+  function checkHeartbeat(): void {
+    let hb: HeartbeatSeen | null | undefined;
+    try {
+      hb = opts.lastHeartbeat?.();
+    } catch (err) {
+      logError(err, "lastHeartbeat");
+      return;
+    }
+    if (!hb) return;
+    if (hb.receivedAt !== seenHeartbeatAt) {
+      seenHeartbeatAt = hb.receivedAt;
+      heartbeatAnswered = true;
+    }
+    const held = opts.db.version();
+    if (hb.stateVersion != null && held != null && hb.stateVersion > held) {
+      opts.db.markStale();
+    }
+  }
+
   function tick(): Promise<void> {
     if (tickInFlight) return tickInFlight;
     tickInFlight = (async () => {
       if (stopped) return;
+      checkHeartbeat();
       let row: SimRun;
       try {
         row = await opts.db.read();
@@ -623,25 +672,34 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       // scheduler; stopped emits one point through onEmit and stays stopped so
       // Start resumes from there; loading keeps it for the first running
       // tick; failed drops it.
+      let seekActed = false;
       if (row.seekTo != null) {
-        await handleSeek(row);
+        seekActed = await handleSeek(row);
       }
       maybeCheckYear(row);
-      // Cadence: write the leader state every `persistEvery` ticks (about once a
-      // second at tickMs=250), or immediately after a status change the worker
-      // made (loadAndStart and handleEnd persist inline; the fall-through case
-      // here is stopActive on a stop written on the run, which also counts).
-      if (
-        (prev === "running" || prev === "loading") &&
-        (row.status === "stopped" || row.status === "failed")
-      ) {
+      // Leader state writes. A status change the worker made writes at once
+      // (loadAndStart and handleEnd persist inline; the fall-through case here
+      // is stopActive on a stop written on the run, which also counts). A
+      // going run writes every `persistEvery` ticks (about once a second at
+      // tickMs=250); an idle run writes after a heartbeat answer and after a
+      // seek it acted on.
+      const idle = row.status === "stopped" || row.status === "failed";
+      if ((prev === "running" || prev === "loading") && idle) {
         workerChangedStatus = true;
       }
-      if (workerChangedStatus || ticksSinceLeaderStateWrite >= persistEvery) {
-        await persistLeaderState();
-      }
+      const write = workerChangedStatus
+        ? true
+        : idle
+          ? heartbeatAnswered || seekActed
+          : ticksSinceLeaderStateWrite >= persistEvery;
+      heartbeatAnswered = false;
+      if (write) await persistLeaderState();
     })().finally(() => {
       tickInFlight = null;
+      if (rerun && !stopped) {
+        rerun = false;
+        tick().catch((err) => logError(err, "tick"));
+      }
     });
     return tickInFlight;
   }
@@ -662,7 +720,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
 
   // The first tick fires after `tickMs`, matching the recurring cadence. A
   // hand-off gains at most a quarter second; the resume path (running run
-  // without an active scheduler) will load the flight on the first tick.
+  // without an active scheduler) loads the flight on the first tick.
   schedule();
 
   return {
@@ -676,6 +734,15 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       }
     },
     tick,
+    hint() {
+      if (stopped) return;
+      opts.db.markStale();
+      if (tickInFlight) {
+        rerun = true;
+        return;
+      }
+      tick().catch((err) => logError(err, "tick"));
+    },
     runningStatus: () => lastRunStatus,
     currentIndex: () => active?.scheduler.currentIndex() ?? lastPersistedIndex,
     currentTotal: () => active?.points.length ?? 0,

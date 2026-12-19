@@ -21,6 +21,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     beaconKey: "wbk_test",
     hubUrl: "wss://hub.local/hub",
     ingestChannel: "simulator-beacon-dev:ingest",
+    controlChannel: "simulator-beacon-dev:control",
     gatewayInternalUrl: "http://gateway.local",
     cognitoIssuer: "https://cognito-idp.us-west-2.amazonaws.com/pool-admin",
     cognitoClientIds: ["client-admin"],
@@ -64,6 +65,12 @@ function makeDb(initial: Partial<SimRun> = {}): FakeDbHandle {
   };
   const db: Db = {
     async init() {},
+    async readFresh() {
+      return this.read();
+    },
+    markStale() {},
+    version: () => null,
+    stats: () => ({ stateReads: 0, stateWrites: 0 }),
     async read() {
       return { ...state.row };
     },
@@ -178,6 +185,7 @@ describe("service (simulator-beacon.md 2 and 8)", () => {
     const service = await startService(makeConfig(), {
       createDb: () => db,
       buildHub: () => new FakeHubClient(),
+      buildControlHub: () => new FakeHubClient(),
       fetchImpl: controller.fetch,
       port: 0,
       installProcessHandlers: false,
@@ -235,6 +243,7 @@ describe("service (simulator-beacon.md 2 and 8)", () => {
     const service = await startService(makeConfig({ forceLeader: true }), {
       createDb: () => db,
       buildHub: () => hub,
+      buildControlHub: () => new FakeHubClient(),
       fetchImpl: controller.fetch,
       port: 0,
       installProcessHandlers: false,
@@ -266,6 +275,7 @@ describe("service (simulator-beacon.md 2 and 8)", () => {
     const service = await startService(makeConfig({ forceLeader: true }), {
       createDb: () => db,
       buildHub: () => new FakeHubClient(),
+      buildControlHub: () => new FakeHubClient(),
       fetchImpl: controller.fetch,
       port: 0,
       installProcessHandlers: false,
@@ -284,8 +294,22 @@ describe("service (simulator-beacon.md 2 and 8)", () => {
       expect(body.debug).not.toBeNull();
       const debug = body.debug as Record<string, unknown>;
       expect(Object.keys(debug).sort()).toEqual(
-        ["process", "run", "source", "transport"].sort(),
+        ["control", "process", "run", "source", "transport"].sort(),
       );
+      const control = debug.control as Record<string, unknown>;
+      expect(Object.keys(control).sort()).toEqual(
+        [
+          "channel",
+          "hintsReceived",
+          "hubState",
+          "lastHintAt",
+          "publishFailures",
+          "publishes",
+          "stateReads",
+          "stateWrites",
+        ].sort(),
+      );
+      expect(control).toMatchObject({ hintsReceived: 0, lastHintAt: null, publishes: 0 });
       const source = debug.source as Record<string, unknown>;
       expect(Object.keys(source).sort()).toEqual(
         ["apiBaseUrl", "cachedYears", "lastFlightLoadAt", "lastFlightLoadMs"].sort(),
@@ -338,6 +362,7 @@ describe("service (simulator-beacon.md 2 and 8)", () => {
     }) as typeof fetch;
     const service = await startService(makeConfig(), {
       buildHub: () => new FakeHubClient(),
+      buildControlHub: () => new FakeHubClient(),
       fetchImpl,
       port: 0,
       installProcessHandlers: false,
@@ -353,6 +378,47 @@ describe("service (simulator-beacon.md 2 and 8)", () => {
       });
       const run = await service.db.read();
       expect(run).toMatchObject({ status: "stopped", speed: 1, leaderState: null });
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it("every node joins the control channel and a hint marks the copy stale and reaches the worker", async () => {
+    const db = makeDb();
+    let staleMarks = 0;
+    db.markStale = () => {
+      staleMarks += 1;
+    };
+    const controller = makeFetch();
+    const controlHubs: FakeHubClient[] = [];
+    const service = await startService(makeConfig(), {
+      createDb: () => db,
+      buildHub: () => new FakeHubClient(),
+      buildControlHub: () => {
+        const h = new FakeHubClient();
+        controlHubs.push(h);
+        return h;
+      },
+      fetchImpl: controller.fetch,
+      port: 0,
+      installProcessHandlers: false,
+      leaderOverrides: { autoStart: false },
+    });
+    try {
+      // A follower holds the connection too.
+      await waitFor(() => controlHubs[0]?.invokes.some((i) => i.method === "JoinChannel") ?? false);
+      const join = controlHubs[0]!.invokes.find((i) => i.method === "JoinChannel")!;
+      expect(join.args).toEqual(["simulator-beacon-dev:control"]);
+      join.resolve();
+      await waitFor(() => (service.buildHeartbeatBody().debug!.control as { channel: boolean }).channel);
+      const before = staleMarks;
+      controlHubs[0]!.emit("ChannelEvent", {
+        channel: "simulator-beacon-dev:control",
+        event: "changed",
+        data: { stateVersion: 3 },
+      });
+      expect(staleMarks).toBe(before + 1);
+      expect(service.buildHeartbeatBody().debug!.control).toMatchObject({ hintsReceived: 1 });
     } finally {
       await service.stop();
     }
