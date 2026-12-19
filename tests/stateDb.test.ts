@@ -132,7 +132,7 @@ describe("createStateDb (simulator-beacon.md 6)", () => {
     await Promise.all([
       leader.writeLeaderState(
         { socketState: "connected" },
-        { year: 2025, index: 33, lastFixAt: "2026-10-18T12:00:01.000Z" },
+        { year: 2025, routeId: null, index: 33, lastFixAt: "2026-10-18T12:00:01.000Z" },
       ),
       follower.update({ speed: 60 }),
     ]);
@@ -161,7 +161,7 @@ describe("createStateDb (simulator-beacon.md 6)", () => {
     await follower.init();
     // A Restart on the other node lands first.
     await follower.update({ status: "loading", index: 0 });
-    await leader.writeLeaderState({}, { year: 2025, index: 50, lastFixAt: null });
+    await leader.writeLeaderState({}, { year: 2025, routeId: null, index: 50, lastFixAt: null });
     expect(doc(rest).run).toMatchObject({ status: "loading", index: 0 });
     expect(doc(rest).leader?.state).toEqual({});
   });
@@ -356,5 +356,21 @@ describe("createStateDb (simulator-beacon.md 6)", () => {
     await db.clearSeekAndSetIndex(2);
     expect(doc(rest)).toMatchObject({ notes: { keep: true }, other: [1, 2] });
     expect(doc(rest).run).toMatchObject({ speed: 5, index: 2, seekTo: null });
+  });
+
+  it("a stored run without routeId reads as null, and progress lands only on the same source", async () => {
+    const clock = makeClock();
+    const rest = createFakeRest(clock.now);
+    const { routeId: _dropped, ...withoutRoute } = defaultRun();
+    rest.setState({ run: { ...withoutRoute, status: "running", year: 2025, index: 4 } }, 3);
+    const db = makeNode(rest, clock);
+    await db.init();
+    expect((await db.read()).routeId).toBeNull();
+    // The run moved to a recording: progress for the year does not land.
+    await db.update({ year: null, routeId: 8, index: 0 });
+    await db.writeLeaderState({}, { year: 2025, routeId: null, index: 30, lastFixAt: null });
+    expect(doc(rest).run).toMatchObject({ year: null, routeId: 8, index: 0 });
+    await db.writeLeaderState({}, { year: null, routeId: 8, index: 12, lastFixAt: null });
+    expect(doc(rest).run).toMatchObject({ routeId: 8, index: 12 });
   });
 });

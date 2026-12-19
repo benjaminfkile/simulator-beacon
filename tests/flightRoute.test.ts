@@ -9,6 +9,7 @@ import { createAdminAuth } from "../src/control/auth.js";
 import { buildControlServer } from "../src/control/routes.js";
 import type { Db, SimRun, SimRunUpdate } from "../src/runStore.js";
 import type { CachedFlight, FlightsCache } from "../src/flights/cache.js";
+import { noRecordings } from "./fakes.js";
 import type { LocationRow } from "../src/flights/api.js";
 import { buildFlightSeries } from "../src/flights/series.js";
 import { haversineMeters } from "../src/flights/geo.js";
@@ -37,6 +38,7 @@ function makeFakeDb(): Db {
   let row: SimRun = {
     status: "stopped",
     year: null,
+    routeId: null,
     speed: 1,
     loop: true,
     cycles: 0,
@@ -111,6 +113,7 @@ function makeCache(entries: Map<number, CachedFlight>, opts: { throwOnLoad?: Err
     },
     async refresh() {},
     cachedYears: () => Array.from(entries.keys()),
+    ...noRecordings(),
     lastLoad: () => ({ at: null, ms: null }),
   };
 }

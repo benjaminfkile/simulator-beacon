@@ -169,6 +169,8 @@ export async function startService(config: Config, deps: ServiceDeps = {}): Prom
       run: worker
         ? {
             status,
+            year: worker.currentSource().year,
+            routeId: worker.currentSource().routeId,
             index: worker.currentIndex(),
             total: worker.currentTotal(),
             nextFixInMs: worker.nextFixInMs(),
@@ -177,6 +179,7 @@ export async function startService(config: Config, deps: ServiceDeps = {}): Prom
       source: {
         apiBaseUrl: config.apiBaseUrl,
         cachedYears: cache.cachedYears(),
+        cachedRecordings: cache.cachedRecordings(),
         lastFlightLoadMs: lastLoad.ms,
         lastFlightLoadAt: lastLoad.at,
       },

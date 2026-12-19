@@ -30,6 +30,7 @@ const RELOAD_RETRY_MS = 1000;
 export interface StoredRun {
   status: SimRunStatus;
   year: number | null;
+  routeId: number | null;
   speed: number;
   loop: boolean;
   cycles: number;
@@ -62,6 +63,7 @@ export function defaultRun(): StoredRun {
   return {
     status: "stopped",
     year: null,
+    routeId: null,
     speed: 1,
     loop: true,
     cycles: 0,
@@ -102,6 +104,7 @@ function normalizeRun(raw: unknown): StoredRun {
   return {
     status: STATUSES.includes(raw.status as SimRunStatus) ? (raw.status as SimRunStatus) : d.status,
     year: intOrNull(raw.year),
+    routeId: intOrNull(raw.routeId),
     speed: intOr(raw.speed, d.speed),
     loop: typeof raw.loop === "boolean" ? raw.loop : d.loop,
     cycles: intOr(raw.cycles, d.cycles),
@@ -308,7 +311,12 @@ export function createStateDb(opts: StateDbOptions): Db {
       d.leader = { state, at: iso(now()) };
       if (!progress || !isObject(d.run)) return;
       const run = normalizeRun(d.run);
-      if (run.status !== "running" || run.year !== progress.year) return;
+      if (
+        run.status !== "running" ||
+        run.year !== progress.year ||
+        run.routeId !== progress.routeId
+      )
+        return;
       d.run = {
         ...run,
         index: progress.index,

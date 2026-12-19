@@ -7,6 +7,7 @@ export const STATE_FIXTURE: ControlState = {
   run: {
     status: "running",
     year: 2025,
+    routeId: null,
     speed: 20,
     loop: true,
     cycles: 0,

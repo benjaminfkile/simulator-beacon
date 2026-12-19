@@ -44,6 +44,7 @@ function makeDb(initial: Partial<SimRun> = {}): FakeDbHandle {
     row: {
       status: "stopped",
       year: null,
+      routeId: null,
       speed: 1,
       loop: true,
       cycles: 0,
@@ -312,8 +313,17 @@ describe("service (simulator-beacon.md 2 and 8)", () => {
       expect(control).toMatchObject({ hintsReceived: 0, lastHintAt: null, publishes: 0 });
       const source = debug.source as Record<string, unknown>;
       expect(Object.keys(source).sort()).toEqual(
-        ["apiBaseUrl", "cachedYears", "lastFlightLoadAt", "lastFlightLoadMs"].sort(),
+        [
+          "apiBaseUrl",
+          "cachedRecordings",
+          "cachedYears",
+          "lastFlightLoadAt",
+          "lastFlightLoadMs",
+        ].sort(),
       );
+      expect(source.cachedRecordings).toEqual([]);
+      const run = debug.run as Record<string, unknown> | null;
+      if (run) expect(run).toMatchObject({ year: null, routeId: null });
       const transport = debug.transport as Record<string, unknown>;
       expect(Object.keys(transport).sort()).toEqual(
         [

@@ -10,6 +10,15 @@ import { createAdminAuth } from "../src/control/auth.js";
 import { buildControlServer } from "../src/control/routes.js";
 import type { Db, SimRun, SimRunUpdate } from "../src/runStore.js";
 import type { FlightsCache } from "../src/flights/cache.js";
+import { noRecordings } from "./fakes.js";
+import {
+  recordingRows,
+  RECORDING_NOT_TIMED_MESSAGE,
+  type CachedRecording,
+  type RecordingItem,
+} from "../src/flights/cache.js";
+import { buildFlightSeries } from "../src/flights/series.js";
+import { fillHeadings, fillSpeeds } from "../src/flights/fill.js";
 
 type Key = Awaited<ReturnType<typeof generateKeyPair>>;
 
@@ -39,6 +48,7 @@ function makeFakeDb(initial: Partial<SimRun> = {}): Db {
   let row: SimRun = {
     status: "stopped",
     year: null,
+    routeId: null,
     speed: 1,
     loop: true,
     cycles: 0,
@@ -135,6 +145,7 @@ function makeFakeCache(
       if (opts.throwOnList) throw new Error("boom");
     },
     cachedYears: () => [],
+    ...noRecordings(),
     lastLoad: () => ({ at: null, ms: null }),
   };
 }
@@ -751,5 +762,298 @@ describe("control API (simulator-beacon.md 5)", () => {
     expect(running30.leaderInstance).toBeNull();
     const running5 = await state({ status: "running", index: 9, leaderState, leaderAt: ago(5_000) });
     expect(running5.beacon).not.toBeNull();
+  });
+});
+
+// Recordings (simulator-beacon.md 4 and 5): route objects in Missoula
+// coordinates.
+const RECORDINGS: RecordingItem[] = [
+  { routeId: 8, name: "2026-prod-beacon-red-nose", pointCount: 4, createdAt: "2026-12-19T12:00:00.000Z" },
+  { routeId: 7, name: "2026-dev-beacon-comet", pointCount: 4, createdAt: "2026-12-19T11:00:00.000Z" },
+];
+
+function cachedRecording(routeId: number, name: string): CachedRecording {
+  const base = Date.parse("2026-12-22T01:00:00.000Z");
+  const headed = fillHeadings(
+    recordingRows({
+      name,
+      points: Array.from({ length: 4 }, (_, i) => ({
+        lat: 46.8721 + i * 0.0001,
+        lng: -114.0012 - i * 0.0001,
+        recordedAt: new Date(base + i * 1000).toISOString(),
+      })),
+    }),
+  );
+  return {
+    routeId,
+    name,
+    points: fillSpeeds(headed),
+    series: buildFlightSeries(headed),
+    loadedAt: new Date().toISOString(),
+    loadMs: 0,
+  };
+}
+
+function makeRecordingCache(
+  opts: { throwOnList?: boolean; loadError?: Error & { code?: string } } = {},
+): FlightsCache {
+  const base = makeFakeCache([{ year: 2025, eventId: 1, name: "2025", pointCount: 4 }]);
+  const load = async (routeId: number) => {
+    if (opts.loadError) throw opts.loadError;
+    const item = RECORDINGS.find((r) => r.routeId === routeId);
+    if (!item) {
+      const err = new Error(`unknown recording ${routeId}`) as Error & { code: string };
+      err.code = "unknown_recording";
+      throw err;
+    }
+    return cachedRecording(item.routeId, item.name);
+  };
+  return {
+    ...base,
+    async listRecordings() {
+      if (opts.throwOnList) throw new Error("routes refused");
+      return RECORDINGS;
+    },
+    loadRecording: load,
+    getOrLoadRecording: load,
+  };
+}
+
+describe("control API recordings (simulator-beacon.md 5)", () => {
+  async function adminToken(): Promise<string> {
+    return mint(key, { token_use: "id", "cognito:groups": ["admin"], email: "alice@example.com" });
+  }
+
+  it("GET /control/recordings lists the recordings newest first", async () => {
+    const server = await buildServer(makeFakeDb(), makeRecordingCache());
+    const res = await inject(server, "GET", "/control/recordings", await adminToken());
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ items: RECORDINGS });
+    await server.close();
+  });
+
+  it("GET /control/recordings answers 502 when the API refused", async () => {
+    const server = await buildServer(makeFakeDb(), makeRecordingCache({ throwOnList: true }));
+    const res = await inject(server, "GET", "/control/recordings", await adminToken());
+    expect(res.statusCode).toBe(502);
+    expect(res.json()).toMatchObject({ code: "upstream_unavailable", message: "routes refused" });
+    await server.close();
+  });
+
+  it("GET /control/recordings refuses a missing token", async () => {
+    const server = await buildServer(makeFakeDb(), makeRecordingCache());
+    const res = await inject(server, "GET", "/control/recordings");
+    expect(res.statusCode).toBe(401);
+    await server.close();
+  });
+
+  it("GET /control/flight?routeId answers the recording's series", async () => {
+    const server = await buildServer(makeFakeDb(), makeRecordingCache());
+    const res = await inject(server, "GET", "/control/flight?routeId=8", await adminToken());
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body).toMatchObject({
+      year: null,
+      eventId: null,
+      routeId: 8,
+      name: "2026-prod-beacon-red-nose",
+      pointCount: 4,
+      hasAltitude: false,
+      speedSource: "derived",
+    });
+    expect(body.points).toHaveLength(4);
+    expect(body.points[1].speedMps).toBeGreaterThan(12);
+    await server.close();
+  });
+
+  it("GET /control/flight?year carries routeId null", async () => {
+    const server = await buildServer(makeFakeDb(), makeRecordingCache());
+    const res = await inject(server, "GET", "/control/flight?year=2025", await adminToken());
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ year: 2025, routeId: null });
+    await server.close();
+  });
+
+  it("GET /control/flight takes exactly one of year and routeId", async () => {
+    const server = await buildServer(makeFakeDb(), makeRecordingCache());
+    const token = await adminToken();
+    for (const qs of ["", "?year=2025&routeId=8", "?routeId=abc", "?routeId="]) {
+      const res = await inject(server, "GET", `/control/flight${qs}`, token);
+      expect(res.statusCode).toBe(400);
+      expect(res.json().code).toBe("validation_failed");
+    }
+    const both = await inject(server, "GET", "/control/flight?year=2025&routeId=8", token);
+    expect(Object.keys(both.json().details.fields).sort()).toEqual(["routeId", "year"]);
+    await server.close();
+  });
+
+  it("GET /control/flight with an unknown routeId answers 400 not a recording", async () => {
+    const server = await buildServer(makeFakeDb(), makeRecordingCache());
+    const res = await inject(server, "GET", "/control/flight?routeId=99", await adminToken());
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({
+      code: "validation_failed",
+      details: { fields: { routeId: "not a recording" } },
+    });
+    await server.close();
+  });
+
+  it("GET /control/flight for a recording without times answers 400 with the message", async () => {
+    const err = new Error(RECORDING_NOT_TIMED_MESSAGE) as Error & { code: string };
+    err.code = "recording_not_timed";
+    const server = await buildServer(makeFakeDb(), makeRecordingCache({ loadError: err }));
+    const res = await inject(server, "GET", "/control/flight?routeId=8", await adminToken());
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({
+      code: "recording_not_timed",
+      message: "recording has points without a time",
+    });
+    await server.close();
+  });
+
+  it("GET /control/flight answers 502 on a transient recording load failure", async () => {
+    const server = await buildServer(
+      makeFakeDb(),
+      makeRecordingCache({ loadError: new Error("network error: unreachable") }),
+    );
+    const res = await inject(server, "GET", "/control/flight?routeId=8", await adminToken());
+    expect(res.statusCode).toBe(502);
+    await server.close();
+  });
+
+  it("POST /control/start with a routeId writes year null and the routeId", async () => {
+    const db = makeFakeDb({ year: 2025, index: 3, total: 10 });
+    const server = await buildServer(db, makeRecordingCache());
+    const res = await inject(server, "POST", "/control/start", await adminToken(), {
+      routeId: 8,
+      speed: 20,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().run).toMatchObject({ status: "loading", year: null, routeId: 8, index: 0, speed: 20 });
+    const row = await db.read();
+    expect(row).toMatchObject({ year: null, routeId: 8, index: 0, total: 0 });
+    await server.close();
+  });
+
+  it("POST /control/start with a year clears the routeId", async () => {
+    const db = makeFakeDb({ routeId: 8, index: 2, total: 4 });
+    const server = await buildServer(db, makeRecordingCache());
+    const res = await inject(server, "POST", "/control/start", await adminToken(), {
+      year: 2025,
+      speed: 1,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().run).toMatchObject({ year: 2025, routeId: null, index: 0 });
+    await server.close();
+  });
+
+  it("POST /control/start takes exactly one of year and routeId", async () => {
+    const server = await buildServer(makeFakeDb(), makeRecordingCache());
+    const token = await adminToken();
+    for (const body of [{ speed: 1 }, { year: 2025, routeId: 8, speed: 1 }]) {
+      const res = await inject(server, "POST", "/control/start", token, body);
+      expect(res.statusCode).toBe(400);
+      expect(res.json().code).toBe("validation_failed");
+      expect(Object.keys(res.json().details.fields).sort()).toEqual(["routeId", "year"]);
+    }
+    const bad = await inject(server, "POST", "/control/start", token, { routeId: 1.5, speed: 1 });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().details.fields.routeId).toBe("must be an integer");
+    await server.close();
+  });
+
+  it("POST /control/start with an unknown routeId answers 400 not a recording", async () => {
+    const server = await buildServer(makeFakeDb(), makeRecordingCache());
+    const res = await inject(server, "POST", "/control/start", await adminToken(), {
+      routeId: 99,
+      speed: 1,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().details.fields).toEqual({ routeId: "not a recording" });
+    await server.close();
+  });
+
+  it("POST /control/start resumes the index for the same recording", async () => {
+    const db = makeFakeDb({ status: "stopped", routeId: 8, index: 2, total: 4 });
+    const server = await buildServer(db, makeRecordingCache());
+    const res = await inject(server, "POST", "/control/start", await adminToken(), {
+      routeId: 8,
+      speed: 5,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().run).toMatchObject({ routeId: 8, index: 2, total: 4 });
+    await server.close();
+  });
+
+  it("POST /control/start starts from 0 for another recording, and for a year after a recording", async () => {
+    const db = makeFakeDb({ status: "stopped", routeId: 8, index: 2, total: 4 });
+    const server = await buildServer(db, makeRecordingCache());
+    const token = await adminToken();
+    const res = await inject(server, "POST", "/control/start", token, { routeId: 7, speed: 5 });
+    expect(res.json().run).toMatchObject({ routeId: 7, index: 0, total: 0 });
+    await db.update({ status: "stopped", index: 2, total: 4 });
+    const toYear = await inject(server, "POST", "/control/start", token, { year: 2025, speed: 5 });
+    expect(toYear.json().run).toMatchObject({ year: 2025, routeId: null, index: 0 });
+    await server.close();
+  });
+
+  it("PATCH /control/run with routeId clears the year, and year clears the routeId", async () => {
+    const db = makeFakeDb({ status: "running", year: 2025, total: 4 });
+    const server = await buildServer(db, makeRecordingCache());
+    const token = await adminToken();
+    const toRecording = await inject(server, "PATCH", "/control/run", token, { routeId: 7 });
+    expect(toRecording.statusCode).toBe(200);
+    expect(toRecording.json().run).toMatchObject({ year: null, routeId: 7 });
+    const toYear = await inject(server, "PATCH", "/control/run", token, { year: 2025 });
+    expect(toYear.json().run).toMatchObject({ year: 2025, routeId: null });
+    await server.close();
+  });
+
+  it("PATCH /control/run refuses year and routeId together, and an unknown routeId", async () => {
+    const db = makeFakeDb({ status: "running", year: 2025 });
+    const server = await buildServer(db, makeRecordingCache());
+    const token = await adminToken();
+    const both = await inject(server, "PATCH", "/control/run", token, { year: 2025, routeId: 7 });
+    expect(both.statusCode).toBe(400);
+    expect(Object.keys(both.json().details.fields).sort()).toEqual(["routeId", "year"]);
+    const unknown = await inject(server, "PATCH", "/control/run", token, { routeId: 99 });
+    expect(unknown.statusCode).toBe(400);
+    expect(unknown.json().details.fields).toEqual({ routeId: "not a recording" });
+    expect((await db.read()).year).toBe(2025);
+    await server.close();
+  });
+
+  it("an index seek works on a recording and answers 409 no_run with neither", async () => {
+    const token = await adminToken();
+    const onRecording = await buildServer(makeFakeDb({ routeId: 8, total: 4 }), makeRecordingCache());
+    const ok = await inject(onRecording, "PATCH", "/control/run", token, { index: 2 });
+    expect(ok.statusCode).toBe(200);
+    await onRecording.close();
+    const empty = await buildServer(makeFakeDb(), makeRecordingCache());
+    const seek = await inject(empty, "PATCH", "/control/run", token, { index: 2 });
+    expect(seek.statusCode).toBe(409);
+    expect(seek.json().code).toBe("no_run");
+    await empty.close();
+  });
+
+  it("POST /control/restart restarts a recording and answers 409 no_run with neither", async () => {
+    const token = await adminToken();
+    const onRecording = await buildServer(makeFakeDb({ routeId: 8, index: 3, total: 4 }), makeRecordingCache());
+    const ok = await inject(onRecording, "POST", "/control/restart", token);
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().run).toMatchObject({ routeId: 8, year: null, index: 0, status: "loading" });
+    await onRecording.close();
+    const empty = await buildServer(makeFakeDb(), makeRecordingCache());
+    const res = await inject(empty, "POST", "/control/restart", token);
+    expect(res.statusCode).toBe(409);
+    expect(res.json().code).toBe("no_run");
+    await empty.close();
+  });
+
+  it("GET /control/state carries routeId beside year", async () => {
+    const server = await buildServer(makeFakeDb({ routeId: 8 }), makeRecordingCache());
+    const res = await inject(server, "GET", "/control/state", await adminToken());
+    expect(res.json().run).toMatchObject({ year: null, routeId: 8 });
+    await server.close();
   });
 });

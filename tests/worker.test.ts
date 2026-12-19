@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { startWorker } from "../src/worker.js";
 import type { Db, RunProgress, SimRun, SimRunUpdate } from "../src/runStore.js";
 import type { FlightsCache } from "../src/flights/cache.js";
+import { noRecordings } from "./fakes.js";
 import type { LocationRow } from "../src/flights/api.js";
 import { ApiError } from "../src/flights/api.js";
 import {
@@ -18,6 +19,8 @@ import {
   type FakeRest,
 } from "beacon-library";
 import { createStateDb, emptyDocument, type SimDocument } from "../src/stateDb.js";
+import { createFlightsCache } from "../src/flights/cache.js";
+import type { EventItem, FlightsApi, RouteItem, RouteObject } from "../src/flights/api.js";
 
 interface FakeDbHandle extends Db {
   readonly row: SimRun;
@@ -34,6 +37,7 @@ function makeDb(initial: Partial<SimRun> = {}): FakeDbHandle {
     row: {
       status: "stopped",
       year: null,
+      routeId: null,
       speed: 1,
       loop: true,
       cycles: 0,
@@ -77,7 +81,12 @@ function makeDb(initial: Partial<SimRun> = {}): FakeDbHandle {
     async writeLeaderState(s, progress) {
       state.row.leaderState = s;
       state.row.leaderAt = new Date().toISOString();
-      if (progress && state.row.status === "running" && state.row.year === progress.year) {
+      if (
+        progress &&
+        state.row.status === "running" &&
+        state.row.year === progress.year &&
+        state.row.routeId === progress.routeId
+      ) {
         state.row.index = progress.index;
         state.row.lastFixAt = progress.lastFixAt ?? state.row.lastFixAt;
       }
@@ -168,6 +177,7 @@ function makeCache(points: LocationRow[]): CountedCache {
     },
     async refresh() {},
     cachedYears: () => [2025],
+    ...noRecordings(),
     lastLoad: () => ({ at: null, ms: null }),
   };
   return Object.defineProperty(cache as CountedCache, "loadCalls", {
@@ -326,6 +336,7 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
       },
       async refresh() {},
       cachedYears: () => [],
+      ...noRecordings(),
       lastLoad: () => ({ at: null, ms: null }),
     };
     const stub = makeSyncScheduler();
@@ -902,6 +913,7 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
       },
       async refresh() {},
       cachedYears: () => [],
+      ...noRecordings(),
       lastLoad: () => ({ at: null, ms: null }),
     };
     const stub = makeSyncScheduler();
@@ -960,6 +972,7 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
       },
       async refresh() {},
       cachedYears: () => [],
+      ...noRecordings(),
       lastLoad: () => ({ at: null, ms: null }),
     };
     const stub = makeSyncScheduler();
@@ -1025,6 +1038,7 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
       },
       async refresh() {},
       cachedYears: () => [],
+      ...noRecordings(),
       lastLoad: () => ({ at: null, ms: null }),
     };
     const stub = makeSyncScheduler();
@@ -1065,6 +1079,7 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
         },
         async refresh() {},
         cachedYears: () => [],
+        ...noRecordings(),
         lastLoad: () => ({ at: null, ms: null }),
       };
       const stub = makeSyncScheduler();
@@ -1105,6 +1120,7 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
       },
       async refresh() {},
       cachedYears: () => [],
+      ...noRecordings(),
       lastLoad: () => ({ at: null, ms: null }),
     };
     const stub = makeSyncScheduler();
@@ -1171,6 +1187,7 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
       },
       async refresh() {},
       cachedYears: () => [],
+      ...noRecordings(),
       lastLoad: () => ({ at: null, ms: null }),
     };
     const stub = makeSyncScheduler();
@@ -1277,6 +1294,7 @@ describe("worker (simulator-beacon.md 2 and 4)", () => {
       },
       async refresh() {},
       cachedYears: () => [],
+      ...noRecordings(),
       lastLoad: () => ({ at: null, ms: null }),
     };
     return cache;
@@ -1701,5 +1719,261 @@ describe("worker reads and writes over the state document (simulator-beacon.md 2
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// Recordings (simulator-beacon.md 4): the real cache over a fake API holding
+// one year and route objects in Missoula coordinates with no speeds and no
+// headings, about 13.6 m a second north-west.
+describe("worker on a recording (simulator-beacon.md 4)", () => {
+  const ROUTE_URL = (id: number) => `https://cdn.example.com/routes/${id}.json`;
+
+  function recordingObject(n: number): RouteObject {
+    const base = Date.parse("2026-12-22T01:00:00.000Z");
+    return {
+      name: "2026-prod-beacon-red-nose",
+      points: Array.from({ length: n }, (_, i) => ({
+        lat: 46.8721 + i * 0.0001,
+        lng: -114.0012 - i * 0.0001,
+        recordedAt: new Date(base + i * 1000).toISOString(),
+      })),
+    };
+  }
+
+  function makeSourceApi(objects: Map<number, RouteObject>): FlightsApi & {
+    routes: RouteItem[];
+    routeFetches: number;
+  } {
+    const events: EventItem[] = [
+      { id: 1, year: 2025, name: "2025", statusId: 4, scheduledAt: null, wentLiveAt: null, endedAt: null },
+    ];
+    const api = {
+      routes: Array.from(objects.entries()).map(([id, o]) => ({
+        id,
+        name: o.name,
+        pointCount: o.points.length,
+        url: ROUTE_URL(id),
+        createdAt: "2026-12-19T10:00:00.000Z",
+      })) as RouteItem[],
+      routeFetches: 0,
+      async listEvents() {
+        return events;
+      },
+      async listPublishedLocations() {
+        return makePoints(10);
+      },
+      async listRoutes() {
+        return api.routes.slice();
+      },
+      async fetchRoutePoints(url: string) {
+        api.routeFetches += 1;
+        const id = Number(url.match(/(\d+)\.json$/)![1]);
+        return objects.get(id)!;
+      },
+    };
+    return api;
+  }
+
+  it("emits the recording's points with filled speed and heading", async () => {
+    const api = makeSourceApi(new Map([[8, recordingObject(5)]]));
+    const cache = createFlightsCache({ api });
+    const db = makeDb({ status: "loading", routeId: 8, speed: 20, index: 0 });
+    const stub = makeSyncScheduler();
+    const emitted: LocationRow[] = [];
+    const worker = startWorker({
+      db,
+      cache,
+      buildLeaderState: () => ({}),
+      onEmit: (e) => emitted.push(e.point),
+      onStop: () => undefined,
+      tickMs: 60_000,
+      startScheduler: stub.runningFactory,
+    });
+    await worker.tick();
+    expect(db.row).toMatchObject({ status: "running", routeId: 8, year: null, total: 5 });
+    for (let i = 0; i < 5; i++) stub.emitOne();
+    expect(emitted).toHaveLength(5);
+    expect(emitted.map((p) => p.lat)).toEqual(recordingObject(5).points.map((p) => p.lat));
+    for (const p of emitted) {
+      expect(p.speedMps!).toBeGreaterThan(12);
+      expect(p.speedMps!).toBeLessThan(15);
+      expect(p.headingDeg!).toBeGreaterThan(270);
+      expect(p.headingDeg!).toBeLessThan(360);
+    }
+    expect(worker.currentSource()).toEqual({ year: null, routeId: 8 });
+    // The leader's progress names the recording.
+    for (let i = 0; i < 4; i++) await worker.tick();
+    expect(db.leaderWrites.at(-1)!.progress).toMatchObject({ year: null, routeId: 8, index: 5 });
+    expect(db.row.index).toBe(5);
+    await worker.stop();
+  });
+
+  it("a switch from a year to a recording restarts from the first point", async () => {
+    const api = makeSourceApi(new Map([[8, recordingObject(6)]]));
+    const cache = createFlightsCache({ api });
+    const db = makeDb({ status: "loading", year: 2025, speed: 20, index: 0, cycles: 2 });
+    const stub = makeSyncScheduler();
+    const emitted: LocationRow[] = [];
+    const worker = startWorker({
+      db,
+      cache,
+      buildLeaderState: () => ({}),
+      onEmit: (e) => emitted.push(e.point),
+      onStop: () => undefined,
+      tickMs: 60_000,
+      startScheduler: stub.runningFactory,
+    });
+    await worker.tick();
+    expect(db.row).toMatchObject({ status: "running", year: 2025, total: 10 });
+    for (let i = 0; i < 4; i++) stub.emitOne();
+    // The operator picks a recording (PATCH writes routeId and clears year).
+    await db.update({ year: null, routeId: 8 });
+    await worker.tick();
+    expect(db.row).toMatchObject({ status: "running", year: null, routeId: 8, index: 0, cycles: 0, total: 6 });
+    expect(stub.currentIndex()).toBe(0);
+    emitted.length = 0;
+    stub.emitOne();
+    expect(emitted[0]!.lat).toBeCloseTo(46.8721, 6);
+    await worker.stop();
+  });
+
+  it("a vanished recording fails the run with no recording <id>", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = makeSourceApi(new Map([[8, recordingObject(6)]]));
+      const cache = createFlightsCache({ api });
+      const db = makeDb({ status: "loading", routeId: 8, speed: 20, index: 0 });
+      const stub = makeSyncScheduler();
+      const worker = startWorker({
+        db,
+        cache,
+        buildLeaderState: () => ({}),
+        onEmit: () => undefined,
+        onStop: () => undefined,
+        startScheduler: stub.runningFactory,
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(db.row.status).toBe("running");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(db.row.status).toBe("running");
+      api.routes.splice(0, 1);
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(db.row.status).toBe("failed");
+      expect(db.row.lastError).toBe("no recording 8");
+      expect(cache.cachedRecordings()).toEqual([]);
+      await worker.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an unknown recording at load fails at once with no recording <id>", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = makeSourceApi(new Map());
+      const cache = createFlightsCache({ api });
+      const db = makeDb({ status: "loading", routeId: 9, speed: 20, index: 0 });
+      const worker = startWorker({
+        db,
+        cache,
+        buildLeaderState: () => ({}),
+        onEmit: () => undefined,
+        onStop: () => undefined,
+        startScheduler: makeSyncScheduler().runningFactory,
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(db.row).toMatchObject({ status: "failed", lastError: "no recording 9" });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(db.updates.filter((u) => u.status === "failed")).toHaveLength(1);
+      await worker.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recording_not_timed fails the run at once with no retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const object = recordingObject(4);
+      object.points[1]!.recordedAt = null;
+      const api = makeSourceApi(new Map([[8, object]]));
+      const cache = createFlightsCache({ api });
+      const db = makeDb({ status: "loading", routeId: 8, speed: 20, index: 0 });
+      const worker = startWorker({
+        db,
+        cache,
+        buildLeaderState: () => ({}),
+        onEmit: () => undefined,
+        onStop: () => undefined,
+        startScheduler: makeSyncScheduler().runningFactory,
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(db.row.status).toBe("failed");
+      expect(db.row.lastError).toBe("recording has points without a time");
+      expect(api.routeFetches).toBe(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(api.routeFetches).toBe(1);
+      expect(db.updates.filter((u) => u.status === "loading")).toEqual([]);
+      expect(db.updates.filter((u) => u.status === "failed")).toHaveLength(1);
+      await worker.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a transient route object failure retries on the backoff", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = makeSourceApi(new Map([[8, recordingObject(4)]]));
+      const realFetch = api.fetchRoutePoints;
+      let failures = 1;
+      api.fetchRoutePoints = async (url: string) => {
+        if (failures > 0) {
+          failures -= 1;
+          api.routeFetches += 1;
+          throw new ApiError(503, null, "http_503: route object fetch failed");
+        }
+        return realFetch(url);
+      };
+      const cache = createFlightsCache({ api });
+      const db = makeDb({ status: "loading", routeId: 8, speed: 20, index: 0 });
+      const worker = startWorker({
+        db,
+        cache,
+        buildLeaderState: () => ({}),
+        onEmit: () => undefined,
+        onStop: () => undefined,
+        startScheduler: makeSyncScheduler().runningFactory,
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(db.row.status).toBe("loading");
+      expect(db.row.lastError).toContain("http_503");
+      await vi.advanceTimersByTimeAsync(1_250);
+      expect(db.row).toMatchObject({ status: "running", total: 4, lastError: null });
+      await worker.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a seek while stopped on a recording peeks at that point", async () => {
+    const api = makeSourceApi(new Map([[8, recordingObject(6)]]));
+    const cache = createFlightsCache({ api });
+    const db = makeDb({ status: "stopped", routeId: 8, speed: 20, index: 0, total: 6, seekTo: 3 });
+    const emitted: LocationRow[] = [];
+    const worker = startWorker({
+      db,
+      cache,
+      buildLeaderState: () => ({}),
+      onEmit: (e) => emitted.push(e.point),
+      onStop: () => undefined,
+      tickMs: 60_000,
+      startScheduler: makeSyncScheduler().runningFactory,
+    });
+    await worker.tick();
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.seq).toBe(4);
+    expect(db.row).toMatchObject({ status: "stopped", index: 3, seekTo: null });
+    await worker.stop();
   });
 });

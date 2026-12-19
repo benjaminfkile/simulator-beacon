@@ -5,6 +5,7 @@ export type RunStatus = "stopped" | "loading" | "running" | "failed";
 export interface SimRun {
   status: RunStatus;
   year: number | null;
+  routeId: number | null;
   speed: number;
   loop: boolean;
   cycles: number;
@@ -46,6 +47,20 @@ export interface YearsResponse {
   items: YearItem[];
 }
 
+export interface RecordingItem {
+  routeId: number;
+  name: string;
+  pointCount: number;
+  createdAt: string;
+}
+
+export interface RecordingsResponse {
+  items: RecordingItem[];
+}
+
+// What a run replays: a year or a flight recording, never both.
+export type FlightSource = { year: number } | { routeId: number };
+
 export interface ApiErrorBody {
   code: string;
   message: string;
@@ -68,8 +83,9 @@ export interface FlightSeriesPoint {
 }
 
 export interface FlightSeries {
-  year: number;
-  eventId: number;
+  year: number | null;
+  eventId: number | null;
+  routeId: number | null;
   name: string;
   pointCount: number;
   firstRecordedAt: string;

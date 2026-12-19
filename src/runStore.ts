@@ -7,6 +7,7 @@ export type SimRunStatus = "stopped" | "loading" | "running" | "failed";
 export interface SimRun {
   status: SimRunStatus;
   year: number | null;
+  routeId: number | null;
   speed: number;
   loop: boolean;
   cycles: number;
@@ -27,6 +28,7 @@ export interface SimRun {
 export interface SimRunUpdate {
   status?: SimRunStatus;
   year?: number | null;
+  routeId?: number | null;
   speed?: number;
   loop?: boolean;
   cycles?: number;
@@ -40,12 +42,40 @@ export interface SimRunUpdate {
   seekAt?: string | null;
 }
 
-// The leader's progress through a running year, written with its leader state.
-// It lands only while the run is still `running` that year, so a Stop, a
-// Start, a Restart, or a year change written by a control route is never
-// overwritten by a progress write that was based on the run before it.
+// What a run replays (simulator-beacon.md 4 and 6): a year (the published
+// locations of that year's event) or a flight recording (a route object). At
+// most one of `year` and `routeId` is non-null on the run; the non-null one is
+// the run's source.
+export type RunSource =
+  | { kind: "year"; year: number }
+  | { kind: "recording"; routeId: number };
+
+export function runSource(run: { year: number | null; routeId: number | null }): RunSource | null {
+  if (run.year != null) return { kind: "year", year: run.year };
+  if (run.routeId != null) return { kind: "recording", routeId: run.routeId };
+  return null;
+}
+
+// A key that compares two sources: `year:2025`, `recording:3`, or `none`.
+export function sourceKey(source: RunSource | null): string {
+  if (!source) return "none";
+  return source.kind === "year" ? `year:${source.year}` : `recording:${source.routeId}`;
+}
+
+// The run fields that name a source: setting one clears the other.
+export function sourceFields(source: RunSource): { year: number | null; routeId: number | null } {
+  return source.kind === "year"
+    ? { year: source.year, routeId: null }
+    : { year: null, routeId: source.routeId };
+}
+
+// The leader's progress through a running source, written with its leader
+// state. It lands only while the run is still `running` that source, so a
+// Stop, a Start, a Restart, or a source change written by a control route is
+// never overwritten by a progress write that was based on the run before it.
 export interface RunProgress {
-  year: number;
+  year: number | null;
+  routeId: number | null;
   index: number;
   lastFixAt: string | null;
 }

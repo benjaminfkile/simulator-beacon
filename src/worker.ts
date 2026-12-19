@@ -24,19 +24,26 @@
 // capture the active run at the top and return when it has changed after any
 // await.
 //
+// A run replays its source: a year (loaded through the cache's `loadYear`) or
+// a flight recording (`getOrLoadRecording`). At most one of `year` and
+// `routeId` is set on the run.
+//
 // While a run is running, the worker asks the cache at most once every 60 s
-// whether `GET /admin/events` still holds an event for the run's year. The
-// check runs beside the tick, never inside it; when the year is gone the next
-// tick fails the run with `no event for year <year>`. A failed check changes
-// nothing and is tried again at the next 60 s mark (simulator-beacon.md 4).
-// A stopped run is checked by the guard `POST /control/start` has.
+// whether the run's source still exists: `GET /admin/events` still holds an
+// event for the year, or `GET /admin/routes` still holds the recording. The
+// check runs beside the tick, never inside it; when the source is gone the
+// next tick fails the run with `no event for year <year>` or
+// `no recording <id>`. A failed check changes nothing and is tried again at
+// the next 60 s mark (simulator-beacon.md 4). A stopped run is checked by the
+// guard `POST /control/start` has.
 //
 // The worker is deliberately independent of the HTTP server: the control API
 // writes the run and publishes a hint; the worker sees the change on the
 // hint's tick. A node that loses leadership stops the worker, and the new
 // leader resumes from the persisted `index`.
 
-import type { Db, SimRun, SimRunStatus } from "./runStore.js";
+import type { Db, RunSource, SimRun, SimRunStatus } from "./runStore.js";
+import { runSource, sourceFields, sourceKey } from "./runStore.js";
 import type { FlightsCache } from "./flights/cache.js";
 import type { LocationRow } from "./flights/api.js";
 import { ApiError } from "./flights/api.js";
@@ -89,6 +96,8 @@ export interface WorkerHandle {
   // after the one in flight).
   hint(): void;
   runningStatus(): SimRunStatus | null;
+  // The source on the run the worker last read.
+  currentSource(): { year: number | null; routeId: number | null };
   currentIndex(): number;
   currentTotal(): number;
   currentCycles(): number;
@@ -97,7 +106,7 @@ export interface WorkerHandle {
 }
 
 interface ActiveRun {
-  year: number;
+  source: RunSource;
   speed: Speed;
   loop: boolean;
   cycles: number;
@@ -120,24 +129,39 @@ function nextRetryDelayMs(attempt: number): number {
     : RETRY_DELAY_TAIL_MS;
 }
 
-// How often the leader re-checks that the run's year still has an event.
-const YEAR_CHECK_INTERVAL_MS = 60_000;
+// How often the leader re-checks that the run's source still exists.
+const SOURCE_CHECK_INTERVAL_MS = 60_000;
 
-// The cache throws a plain Error with `code = "unknown_year"` when no event
-// exists for the year; that is permanent, like a 4xx.
-function isUnknownYearError(err: unknown): boolean {
-  return (
-    err instanceof Error &&
-    (err as Error & { code?: unknown }).code === "unknown_year"
-  );
+// The cache throws a plain Error with a `code` for a permanent failure: no
+// event for the year (`unknown_year`), no route for the recording
+// (`unknown_recording`), or a recording with points without a time
+// (`recording_not_timed`). None is retried, like a 4xx.
+const PERMANENT_CODES: readonly string[] = [
+  "unknown_year",
+  "unknown_recording",
+  "recording_not_timed",
+];
+
+function errorCode(err: unknown): string | null {
+  if (!(err instanceof Error) || err instanceof ApiError) return null;
+  const code = (err as Error & { code?: unknown }).code;
+  return typeof code === "string" ? code : null;
 }
 
-function noEventMessage(year: number): string {
-  return `no event for year ${year}`;
+// The lastError of a run whose source is gone.
+function missingSourceMessage(source: RunSource): string {
+  return source.kind === "year"
+    ? `no event for year ${source.year}`
+    : `no recording ${source.routeId}`;
+}
+
+function sourceLog(source: RunSource): Record<string, unknown> {
+  return source.kind === "year" ? { year: source.year } : { routeId: source.routeId };
 }
 
 function isTransientLoadError(err: unknown): boolean {
-  if (isUnknownYearError(err)) return false;
+  const code = errorCode(err);
+  if (code != null && PERMANENT_CODES.includes(code)) return false;
   if (!(err instanceof ApiError)) return true;
   const s = err.status;
   if (s == null) return true;
@@ -163,16 +187,18 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
   // Pending retry for a transient flight-load failure. When the run is still
   // `loading` with no active scheduler and `now() >= pendingRetryAt`, the tick
   // calls loadAndStart again with the run's current index. The counter resets
-  // on a successful load, on a year change, and on a `stopped` run.
+  // on a successful load, on a source change, and on a `stopped` run.
   let pendingRetryAt: number | null = null;
   let retryAttempt = 0;
-  let retryYear: number | null = null;
-  // The year check: when the last one started (or a load last confirmed the
-  // year), whether one is in flight, and a year a check found gone, which the
-  // next tick acts on.
-  let yearCheckAt = now();
-  let yearCheckInFlight = false;
-  let goneYear: number | null = null;
+  let retrySource: string | null = null;
+  // The source check: when the last one started (or a load last confirmed
+  // the source), whether one is in flight, and a source a check found gone
+  // (its key), which the next tick acts on.
+  let sourceCheckAt = now();
+  let sourceCheckInFlight = false;
+  let goneSource: string | null = null;
+  // The source on the run last read, for the heartbeat.
+  let lastSource: { year: number | null; routeId: number | null } = { year: null, routeId: null };
   // The heartbeat answer last seen, and whether a newer one arrived since the
   // last idle leader state write was considered.
   let seenHeartbeatAt: string | null = opts.lastHeartbeat?.()?.receivedAt ?? null;
@@ -185,7 +211,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
   function resetLoadRetry(): void {
     pendingRetryAt = null;
     retryAttempt = 0;
-    retryYear = null;
+    retrySource = null;
   }
 
   function logError(err: unknown, where: string, extra: Record<string, unknown> = {}): void {
@@ -222,7 +248,11 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
   async function persistLeaderState(): Promise<void> {
     const run = active;
     const progress = run
-      ? { year: run.year, index: run.scheduler.currentIndex(), lastFixAt: run.lastFixAt }
+      ? {
+          ...sourceFields(run.source),
+          index: run.scheduler.currentIndex(),
+          lastFixAt: run.lastFixAt,
+        }
       : undefined;
     try {
       await opts.db.writeLeaderState(buildLeaderPayload(), progress);
@@ -251,7 +281,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     try {
       opts.onEmit({ point: e.point, recordedAtNow: e.recordedAtNow });
     } catch (err) {
-      logError(err, "onEmit", { year: run.year, index: e.index });
+      logError(err, "onEmit", { ...sourceLog(run.source), index: e.index });
     }
     // The index and lastFixAt reach the document with the next leader state
     // write (about once a second), so a hand-off resumes within about a
@@ -265,7 +295,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     const total = run.points.length;
     // Loop at the end (simulator-beacon.md 4): when `loop` is true (the run's
     // current value), start again from the first point at once with the same
-    // year and speed, and bump `cycles`, persisted on the run. When it is
+    // source and speed, and bump `cycles`, persisted on the run. When it is
     // false the run stops with the index at the last point.
     if (run.loop) {
       const nextCycles = run.cycles + 1;
@@ -298,11 +328,12 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
   }
 
   async function loadAndStart(row: SimRun): Promise<void> {
-    if (row.year == null) {
+    const source = runSource(row);
+    if (source == null) {
       try {
-        await opts.db.update({ status: "failed", lastError: "no year" });
+        await opts.db.update({ status: "failed", lastError: "no year or recording" });
       } catch (err) {
-        logError(err, "update failed(no year)");
+        logError(err, "update failed(no source)");
       }
       lastRunStatus = "failed";
       resetLoadRetry();
@@ -322,10 +353,15 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     }
     let flight;
     try {
-      flight = await opts.cache.loadYear(row.year);
+      flight =
+        source.kind === "year"
+          ? await opts.cache.loadYear(source.year)
+          : await opts.cache.getOrLoadRecording(source.routeId);
     } catch (err) {
-      const message = isUnknownYearError(err)
-        ? noEventMessage(row.year)
+      const code = errorCode(err);
+      const message =
+        code === "unknown_year" || code === "unknown_recording"
+        ? missingSourceMessage(source)
         : err instanceof ApiError
           ? `${err.code ?? "api_error"}: ${err.message}`
           : err instanceof Error
@@ -337,7 +373,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         retryAttempt += 1;
         const delay = nextRetryDelayMs(retryAttempt);
         pendingRetryAt = now() + delay;
-        retryYear = row.year;
+        retrySource = sourceKey(source);
         try {
           await opts.db.update({ status: "loading", lastError: message });
         } catch (dbErr) {
@@ -347,7 +383,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         if (log?.warn) {
           try {
             log.warn(
-              { year: row.year, err: message, delayMs: delay },
+              { ...sourceLog(source), err: message, delayMs: delay },
               "flight load failed; retrying",
             );
           } catch {
@@ -384,18 +420,18 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       speed: row.speed as Speed,
       onEmit: (e) => {
         handleEmit(e).catch((err) =>
-          logError(err, "handleEmit", { year: row.year, index: e.index }),
+          logError(err, "handleEmit", { ...sourceLog(source), index: e.index }),
         );
       },
       onEnd: () => {
         handleEnd().catch((err) =>
-          logError(err, "handleEnd", { year: row.year }),
+          logError(err, "handleEnd", sourceLog(source)),
         );
       },
       isoNow,
     });
     active = {
-      year: row.year,
+      source,
       speed: row.speed as Speed,
       loop: row.loop,
       cycles: row.cycles,
@@ -418,38 +454,41 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
     }
     lastRunStatus = "running";
     resetLoadRetry();
-    yearCheckAt = now();
-    goneYear = null;
+    sourceCheckAt = now();
+    goneSource = null;
     scheduler.start(startIndex);
     // A status change the worker made: persist the leader state immediately.
     await persistLeaderState();
   }
 
-  async function failMissingYear(year: number): Promise<void> {
+  async function failMissingSource(source: RunSource): Promise<void> {
     if (active) await stopActive();
     resetLoadRetry();
     try {
-      await opts.db.update({ status: "failed", lastError: noEventMessage(year) });
+      await opts.db.update({ status: "failed", lastError: missingSourceMessage(source) });
     } catch (err) {
-      logError(err, "update failed(no event)", { year });
+      logError(err, "update failed(missing source)", sourceLog(source));
     }
     lastRunStatus = "failed";
     // A status change the worker made: persist the leader state immediately.
     await persistLeaderState();
   }
 
-  function maybeCheckYear(row: SimRun): void {
-    if (yearCheckInFlight || row.year == null) return;
+  function maybeCheckSource(row: SimRun): void {
+    const source = runSource(row);
+    if (sourceCheckInFlight || source == null) return;
     if (row.status !== "running" || active == null) return;
-    if (now() - yearCheckAt < YEAR_CHECK_INTERVAL_MS) return;
-    const year = row.year;
-    yearCheckAt = now();
-    yearCheckInFlight = true;
-    opts.cache
-      .hasYear(year)
+    if (now() - sourceCheckAt < SOURCE_CHECK_INTERVAL_MS) return;
+    sourceCheckAt = now();
+    sourceCheckInFlight = true;
+    const check =
+      source.kind === "year"
+        ? opts.cache.hasYear(source.year)
+        : opts.cache.hasRecording(source.routeId);
+    check
       .then(
         (present) => {
-          if (!present && !stopped) goneYear = year;
+          if (!present && !stopped) goneSource = sourceKey(source);
         },
         (err) => {
           // A failed check (network, 5xx, 408, 429, or anything else) changes
@@ -457,8 +496,8 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
           if (!log?.warn) return;
           try {
             log.warn(
-              { year, err: err instanceof Error ? err.message : String(err) },
-              "year check failed; retrying at the next mark",
+              { ...sourceLog(source), err: err instanceof Error ? err.message : String(err) },
+              "source check failed; retrying at the next mark",
             );
           } catch {
             // A logger throw must not escape into the loop.
@@ -466,7 +505,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         },
       )
       .finally(() => {
-        yearCheckInFlight = false;
+        sourceCheckInFlight = false;
       });
   }
 
@@ -506,15 +545,19 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       }
       return true;
     }
-    // Stopped with a year on the run: peek at that point through onEmit and
-    // persist the index; the status stays stopped so Start resumes from
+    // Stopped with a source on the run: peek at that point through onEmit
+    // and persist the index; the status stays stopped so Start resumes from
     // there.
-    if (row.status === "stopped" && row.year != null) {
+    const source = runSource(row);
+    if (row.status === "stopped" && source != null) {
       let flight;
       try {
-        flight = await opts.cache.getOrLoadYear(row.year);
+        flight =
+          source.kind === "year"
+            ? await opts.cache.getOrLoadYear(source.year)
+            : await opts.cache.getOrLoadRecording(source.routeId);
       } catch (err) {
-        logError(err, "getOrLoadYear(peek)", { year: row.year, seekTo });
+        logError(err, "load(peek)", { ...sourceLog(source), seekTo });
         try {
           await opts.db.dropSeek(seekTo);
         } catch (dbErr) {
@@ -535,7 +578,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       try {
         opts.onEmit({ point, recordedAtNow: isoNow() });
       } catch (err) {
-        logError(err, "onEmit(peek)", { year: row.year, index: idx });
+        logError(err, "onEmit(peek)", { ...sourceLog(source), index: idx });
       }
       lastPersistedIndex = idx;
       try {
@@ -545,11 +588,11 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       }
       return true;
     }
-    // Any other combination (stopped with no year): drop the seek.
+    // Any other combination (stopped with no source): drop the seek.
     try {
       await opts.db.dropSeek(seekTo);
     } catch (err) {
-      logError(err, "dropSeek(no year)", { seekTo });
+      logError(err, "dropSeek(no source)", { seekTo });
     }
     return true;
   }
@@ -590,17 +633,20 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       ticksSinceLeaderStateWrite += 1;
       const prev = lastRunStatus;
       lastRunStatus = row.status;
-      if (goneYear != null) {
-        // A year check found the run's year gone: a running or stopped run
-        // for that year fails; anything else (a new year, a Start that is
-        // loading, a failed run) has moved on.
-        const year = goneYear;
-        goneYear = null;
+      lastSource = { year: row.year, routeId: row.routeId };
+      const source = runSource(row);
+      if (goneSource != null) {
+        // A source check found the run's source gone: a running or stopped
+        // run on that source fails; anything else (a new source, a Start that
+        // is loading, a failed run) has moved on.
+        const gone = goneSource;
+        goneSource = null;
         if (
-          row.year === year &&
+          source != null &&
+          sourceKey(source) === gone &&
           (row.status === "running" || row.status === "stopped")
         ) {
-          await failMissingYear(year);
+          await failMissingSource(source);
           return;
         }
       }
@@ -620,9 +666,9 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
         return;
       } else if (row.status === "loading" && !active) {
         // Still loading after a transient flight-load failure: retry when the
-        // backoff delay has elapsed, or right away if the run's year changed
-        // during the wait.
-        if (row.year !== retryYear) {
+        // backoff delay has elapsed, or right away if the run's source
+        // changed during the wait.
+        if (sourceKey(source) !== retrySource) {
           resetLoadRetry();
           await loadAndStart(row);
           return;
@@ -641,17 +687,18 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
           return;
         }
         // Compare the run with what is running and apply per section 4:
-        // a new year stops the active run and restarts from the first point;
+        // a new source (a year or a recording) stops the active run and
+        // restarts from the first point;
         // a new speed re-times the next delay in place; a new loop applies at
         // the next end. Cycles is authoritative on the run so a follower
         // taking over never regresses it.
-        if (row.year != null && row.year !== active.year) {
+        if (source != null && sourceKey(source) !== sourceKey(active.source)) {
           await stopActive();
           const patched: SimRun = { ...row, index: 0, cycles: 0 };
           try {
             await opts.db.update({ index: 0, cycles: 0 });
           } catch (err) {
-            logError(err, "update year switch");
+            logError(err, "update source switch");
           }
           resetLoadRetry();
           await loadAndStart(patched);
@@ -676,7 +723,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       if (row.seekTo != null) {
         seekActed = await handleSeek(row);
       }
-      maybeCheckYear(row);
+      maybeCheckSource(row);
       // Leader state writes. A status change the worker made writes at once
       // (loadAndStart and handleEnd persist inline; the fall-through case here
       // is stopActive on a stop written on the run, which also counts). A
@@ -744,6 +791,7 @@ export function startWorker(opts: WorkerOptions): WorkerHandle {
       tick().catch((err) => logError(err, "tick"));
     },
     runningStatus: () => lastRunStatus,
+    currentSource: () => ({ ...lastSource }),
     currentIndex: () => active?.scheduler.currentIndex() ?? lastPersistedIndex,
     currentTotal: () => active?.points.length ?? 0,
     currentCycles: () => active?.cycles ?? 0,

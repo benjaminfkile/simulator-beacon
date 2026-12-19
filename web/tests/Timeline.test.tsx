@@ -21,6 +21,7 @@ function makeFlight(pointCount = 100): FlightSeries {
   return {
     year: 2025,
     eventId: 7,
+    routeId: null,
     name: "WMSFO 2025",
     pointCount,
     firstRecordedAt: "2025-12-22T01:00:00.000Z",
