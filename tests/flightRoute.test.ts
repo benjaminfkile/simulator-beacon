@@ -55,6 +55,12 @@ function makeFakeDb(): Db {
   };
   return {
     async init() {},
+    async readFresh() {
+      return this.read();
+    },
+    markStale() {},
+    version: () => null,
+    stats: () => ({ stateReads: 0, stateWrites: 0 }),
     async read() {
       return { ...row };
     },

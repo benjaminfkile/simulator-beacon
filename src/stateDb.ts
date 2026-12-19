@@ -8,15 +8,24 @@
 // from the stored document and changes only `run` or `leader`, so any other
 // top-level key survives.
 //
-// Reads share one copy per node: `read()` reloads only when the copy is older
-// than 250 ms, and concurrent reads wait on the same reload. A failed reload
-// (a 429, a transport error) keeps the last copy. A failed write rejects; the
-// worker logs it and writes again on a later tick.
+// Reads share one copy per node and a `stale` flag. `read()` (the worker's
+// tick) answers from the copy and reloads only when it is stale; the copy
+// becomes stale on a hub hint, on a heartbeat answer carrying a newer
+// `stateVersion`, when the worker starts, and after a write that met a
+// conflict (`markStale`). `readFresh()` (the control routes) also reloads
+// when the copy is older than 1000 ms. Concurrent reads wait on the same
+// reload. A failed reload (a 429, a transport error) keeps the last copy, and
+// no reload is tried for another 1000 ms. A failed write rejects; the worker
+// logs it and writes again later. The reads and writes this node makes are
+// counted (`stats`).
 
 import type { GetStateResponse, PutStateResponse, Rest, RestError, StateStore } from "beacon-library";
 import type { Db, RunProgress, SimRun, SimRunStatus, SimRunUpdate } from "./runStore.js";
 
-export const STATE_COPY_MAX_AGE_MS = 250;
+// The oldest copy a control route answers from.
+export const CONTROL_READ_MAX_AGE_MS = 1000;
+// How long a failed reload holds off the next one.
+const RELOAD_RETRY_MS = 1000;
 
 export interface StoredRun {
   status: SimRunStatus;
@@ -163,10 +172,15 @@ export function createStateDb(opts: StateDbOptions): Db {
   const { store } = opts;
   const now = opts.now ?? (() => Date.now());
   const iso = (ms: number) => new Date(ms).toISOString();
-  // When the store's copy was last read or written; -Infinity means the next
-  // read reloads.
+  // When the store's copy was last read or written.
   let copyAt = Number.NEGATIVE_INFINITY;
+  // Set when the copy may be behind the document; the next read reloads.
+  let stale = true;
+  // After a failed reload, no reload before this time.
+  let reloadAfter = Number.NEGATIVE_INFINITY;
   let reloading: Promise<void> | null = null;
+  let stateReads = 0;
+  let stateWrites = 0;
 
   function toSimRun(doc: SimDocument): SimRun {
     const run = normalizeRun(doc.run);
@@ -182,6 +196,8 @@ export function createStateDb(opts: StateDbOptions): Db {
 
   function reload(): Promise<void> {
     if (!reloading) {
+      stale = false;
+      stateReads += 1;
       reloading = store
         .load()
         .then(
@@ -190,10 +206,11 @@ export function createStateDb(opts: StateDbOptions): Db {
           },
           (err: unknown) => {
             // The store logged the failure. With a copy in hand the read
-            // answers from it and the next reload waits another 250 ms;
-            // without one there is nothing to answer.
+            // answers from it, the copy stays stale, and the next reload
+            // waits 1000 ms; without one there is nothing to answer.
+            stale = true;
+            reloadAfter = now() + RELOAD_RETRY_MS;
             if (!store.current()) throw err;
-            copyAt = now();
           },
         )
         .finally(() => {
@@ -204,6 +221,7 @@ export function createStateDb(opts: StateDbOptions): Db {
   }
 
   async function write(mutator: (doc: SimDocument) => void): Promise<SimDocument> {
+    stateWrites += 1;
     const snap = await store.update(mutator);
     copyAt = now();
     return snap.state;
@@ -223,11 +241,13 @@ export function createStateDb(opts: StateDbOptions): Db {
       if (err !== UNCHANGED) throw err;
       // After a conflict the store keeps the copy it had before the write, so
       // the next read reloads.
-      if (attempts > 1) copyAt = Number.NEGATIVE_INFINITY;
+      if (attempts > 1) stale = true;
     }
   }
 
   async function init(): Promise<void> {
+    stale = false;
+    stateReads += 1;
     const snap = await store.load();
     copyAt = now();
     if (isObject(snap.state.run)) return;
@@ -238,11 +258,38 @@ export function createStateDb(opts: StateDbOptions): Db {
     });
   }
 
-  async function read(): Promise<SimRun> {
-    if (!store.current() || now() - copyAt >= STATE_COPY_MAX_AGE_MS) await reload();
+  function answer(): SimRun {
     const snap = store.current();
     if (!snap) throw new Error("the state document has not been read");
     return toSimRun(snap.state);
+  }
+
+  function mayReload(): boolean {
+    return !reloading && now() >= reloadAfter;
+  }
+
+  async function read(): Promise<SimRun> {
+    if (reloading) await reloading;
+    else if (!store.current() || (stale && mayReload())) await reload();
+    return answer();
+  }
+
+  async function readFresh(): Promise<SimRun> {
+    if (reloading) await reloading;
+    else if (
+      !store.current() ||
+      ((stale || now() - copyAt >= CONTROL_READ_MAX_AGE_MS) && mayReload())
+    )
+      await reload();
+    return answer();
+  }
+
+  function markStale(): void {
+    stale = true;
+  }
+
+  function version(): number | null {
+    return store.current()?.version ?? null;
   }
 
   async function update(patch: SimRunUpdate): Promise<SimRun> {
@@ -292,5 +339,17 @@ export function createStateDb(opts: StateDbOptions): Db {
     // The store holds no connection.
   }
 
-  return { init, read, update, writeLeaderState, clearSeekAndSetIndex, dropSeek, close };
+  return {
+    init,
+    read,
+    readFresh,
+    markStale,
+    version,
+    stats: () => ({ stateReads, stateWrites }),
+    update,
+    writeLeaderState,
+    clearSeekAndSetIndex,
+    dropSeek,
+    close,
+  };
 }

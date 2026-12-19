@@ -58,6 +58,12 @@ function makeFakeDb(initial: Partial<SimRun> = {}): Db {
   };
   return {
     async init() {},
+    async readFresh() {
+      return this.read();
+    },
+    markStale() {},
+    version: () => null,
+    stats: () => ({ stateReads: 0, stateWrites: 0 }),
     async read() {
       return { ...row };
     },
@@ -144,7 +150,11 @@ beforeAll(async () => {
   peopleKey = await makeKey();
 });
 
-async function buildServer(fakeDb: Db, fakeCache: FlightsCache): Promise<FastifyInstance> {
+async function buildServer(
+  fakeDb: Db,
+  fakeCache: FlightsCache,
+  publish?: (stateVersion: number | null) => void,
+): Promise<FastifyInstance> {
   const auth = createAdminAuth({
     issuer: ADMIN_ISSUER,
     audiences: [ADMIN_AUD],
@@ -159,6 +169,7 @@ async function buildServer(fakeDb: Db, fakeCache: FlightsCache): Promise<Fastify
     probe: () => ({ configLoaded: true, leaderPolledOnce: true, isLeader: true }),
     buildBeaconState: () => ({}),
     instance: "test-instance",
+    ...(publish ? { publish } : {}),
   });
   return server;
 }
@@ -644,5 +655,101 @@ describe("control API (simulator-beacon.md 5)", () => {
     expect(body.run.index).toBe(0);
     expect(body.run.year).toBe(2025);
     await server.close();
+  });
+
+  // A fake db whose writes and version are logged in order with the hints.
+  function loggedDb(initial: Partial<SimRun>, log: string[]): Db {
+    const inner = makeFakeDb(initial);
+    let version = 7;
+    return {
+      ...inner,
+      version: () => version,
+      async readFresh() {
+        log.push("read");
+        return inner.read();
+      },
+      async update(patch) {
+        const row = await inner.update(patch);
+        version += 1;
+        log.push(`write:${version}`);
+        return row;
+      },
+    };
+  }
+
+  it("each write route publishes one hint after its write, with the version it produced", async () => {
+    const cases: Array<{ method: string; path: string; body?: unknown; initial: Partial<SimRun> }> = [
+      { method: "POST", path: "/control/start", body: { year: 2025, speed: 20 }, initial: {} },
+      { method: "POST", path: "/control/stop", initial: { status: "running", year: 2025 } },
+      { method: "POST", path: "/control/restart", initial: { status: "stopped", year: 2025 } },
+      { method: "PATCH", path: "/control/run", body: { speed: 60 }, initial: { status: "running", year: 2025 } },
+      { method: "PATCH", path: "/control/run", body: { index: 4 }, initial: { status: "stopped", year: 2025 } },
+    ];
+    const token = await mint(key, { token_use: "id", "cognito:groups": ["admin"] });
+    for (const c of cases) {
+      const log: string[] = [];
+      const server = await buildServer(
+        loggedDb(c.initial, log),
+        makeFakeCache([{ year: 2025, eventId: 1, name: "2025", pointCount: 100 }]),
+        (v) => log.push(`publish:${v}`),
+      );
+      const res = await inject(server, c.method, c.path, token, c.body);
+      expect(res.statusCode).toBe(200);
+      const writes = log.filter((l) => l.startsWith("write"));
+      const publishes = log.filter((l) => l.startsWith("publish"));
+      expect(writes).toEqual(["write:8"]);
+      expect(publishes).toEqual(["publish:8"]);
+      expect(log.indexOf("publish:8")).toBe(log.indexOf("write:8") + 1);
+      await server.close();
+    }
+  });
+
+  it("GET /control/state, a refused write, and a PATCH with nothing to change never publish", async () => {
+    const token = await mint(key, { token_use: "id", "cognito:groups": ["admin"] });
+    const log: string[] = [];
+    const server = await buildServer(
+      loggedDb({ status: "running", year: 2025 }, log),
+      makeFakeCache([{ year: 2025, eventId: 1, name: "2025", pointCount: 100 }]),
+      (v) => log.push(`publish:${v}`),
+    );
+    expect((await inject(server, "GET", "/control/state", token)).statusCode).toBe(200);
+    expect((await inject(server, "GET", "/control/state", token)).statusCode).toBe(200);
+    expect(
+      (await inject(server, "POST", "/control/start", token, { year: 2025, speed: 20 })).statusCode,
+    ).toBe(409);
+    expect((await inject(server, "PATCH", "/control/run", token, {})).statusCode).toBe(200);
+    expect(log.filter((l) => l.startsWith("publish"))).toEqual([]);
+    expect(log.filter((l) => l === "read").length).toBe(4);
+    await server.close();
+  });
+
+  it("the leader state counts as fresh for 45 s while the run is stopped and 10 s while it runs", async () => {
+    const token = await mint(key, { token_use: "id", "cognito:groups": ["admin"] });
+    const leaderState = {
+      name: "simulator",
+      socketState: "connected",
+      run: { index: 55, cycles: 3, nextFixInMs: null, status: "stopped" },
+    };
+    const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+    const state = async (initial: Partial<SimRun>) => {
+      const server = await buildServer(makeFakeDb(initial), makeFakeCache([]));
+      const body = (await inject(server, "GET", "/control/state", token)).json();
+      await server.close();
+      return body;
+    };
+    const stopped30 = await state({ status: "stopped", index: 9, leaderState, leaderAt: ago(30_000) });
+    expect(stopped30.beacon).toMatchObject({ name: "simulator", socketState: "connected" });
+    expect(stopped30.leaderInstance).toBe("test-instance");
+    expect(stopped30.run.index).toBe(55);
+    const failed30 = await state({ status: "failed", index: 9, leaderState, leaderAt: ago(30_000) });
+    expect(failed30.beacon).not.toBeNull();
+    const stopped50 = await state({ status: "stopped", index: 9, leaderState, leaderAt: ago(50_000) });
+    expect(stopped50.beacon).toBeNull();
+    expect(stopped50.run.index).toBe(9);
+    const running30 = await state({ status: "running", index: 9, leaderState, leaderAt: ago(30_000) });
+    expect(running30.beacon).toBeNull();
+    expect(running30.leaderInstance).toBeNull();
+    const running5 = await state({ status: "running", index: 9, leaderState, leaderAt: ago(5_000) });
+    expect(running5.beacon).not.toBeNull();
   });
 });

@@ -1,7 +1,8 @@
 // Wires the beacon-library core to the simulator's worker, the run in the
-// beacon's state document, and the control server. `main.ts` is a thin caller
-// of `startService`; the returned `stop()` unwinds the leader, the worker, the
-// beacon, and the HTTP server in that order.
+// beacon's state document, the control hints on the hub, and the control
+// server. `main.ts` is a thin caller of `startService`; the returned `stop()`
+// unwinds the leader, the worker, the beacon, the hints connection, and the
+// HTTP server in that order.
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -28,6 +29,7 @@ import { createFlightsApi } from "./flights/api.js";
 import { createFlightsCache } from "./flights/cache.js";
 import { createAdminAuth } from "./control/auth.js";
 import { buildControlServer } from "./control/routes.js";
+import { createControlHints } from "./control/hints.js";
 import { startWorker, type WorkerHandle } from "./worker.js";
 
 export interface ServiceLeaderOverrides {
@@ -42,6 +44,8 @@ export interface ServiceDeps {
   logger?: Logger;
   createDb?: (opts: { rest: Rest }) => Db;
   buildHub?: (o: HubOptions) => HubClient;
+  // The control hints connection; falls back to `buildHub`.
+  buildControlHub?: (o: HubOptions) => HubClient;
   fetchImpl?: typeof fetch;
   now?: () => number;
   port?: number;
@@ -157,6 +161,8 @@ export async function startService(config: Config, deps: ServiceDeps = {}): Prom
   }
   function buildDebug(): Record<string, unknown> {
     const s = beacon.state;
+    const hintStats = hints.stats();
+    const stateCounts = db.stats();
     const lastLoad = cache.lastLoad();
     const status = worker?.runningStatus() ?? null;
     return {
@@ -173,6 +179,16 @@ export async function startService(config: Config, deps: ServiceDeps = {}): Prom
         cachedYears: cache.cachedYears(),
         lastFlightLoadMs: lastLoad.ms,
         lastFlightLoadAt: lastLoad.at,
+      },
+      control: {
+        channel: hintStats.channel,
+        hubState: hintStats.hubState,
+        hintsReceived: hintStats.hintsReceived,
+        lastHintAt: hintStats.lastHintAt,
+        publishes: hintStats.publishes,
+        publishFailures: hintStats.publishFailures,
+        stateReads: stateCounts.stateReads,
+        stateWrites: stateCounts.stateWrites,
       },
       transport: {
         socketState: s.socketState,
@@ -211,6 +227,28 @@ export async function startService(config: Config, deps: ServiceDeps = {}): Prom
     : createRunDb(beacon.rest, beaconLog);
   await db.init();
 
+  // Control hints (simulator-beacon.md 2): every node joins the service's
+  // control channel; a hint marks this node's copy of the document stale and
+  // runs the leader's tick at once. A forced leader (the local recipe) skips
+  // publishing and its control routes call the handler directly.
+  const hints = createControlHints({
+    hubUrl: config.hubUrl,
+    channel: config.controlChannel,
+    gatewayInternalUrl: config.gatewayInternalUrl,
+    token: config.forceLeader ? null : config.gatewayRealtimeToken,
+    log: beaconLog,
+    ...(deps.buildControlHub || deps.buildHub
+      ? { buildHub: (deps.buildControlHub ?? deps.buildHub)! }
+      : {}),
+    ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+  });
+  function onControlChange(): void {
+    db.markStale();
+    worker?.hint();
+  }
+  hints.onHint(onControlChange);
+  hints.start();
+
   function beaconLeaderState(): Record<string, unknown> {
     const s = beacon.state;
     const hb = s.lastHeartbeat;
@@ -241,6 +279,9 @@ export async function startService(config: Config, deps: ServiceDeps = {}): Prom
     }),
     buildBeaconState: () => beaconLeaderState(),
     instance,
+    publish: config.forceLeader
+      ? () => onControlChange()
+      : (stateVersion) => hints.publish(stateVersion),
   });
 
   await server.listen({ port: deps.port ?? 3000, host: deps.host ?? "0.0.0.0" });
@@ -261,6 +302,7 @@ export async function startService(config: Config, deps: ServiceDeps = {}): Prom
       worker = startWorker({
         db,
         cache,
+        lastHeartbeat: () => beacon.state.lastHeartbeat,
         buildLeaderState: () => beaconLeaderState(),
         onEmit: ({ point, recordedAtNow }) => {
           setLatestFix(beacon.state, {
@@ -319,6 +361,7 @@ export async function startService(config: Config, deps: ServiceDeps = {}): Prom
         worker = null;
       }
       await beacon.stop();
+      await hints.stop();
       await server.close();
       await db.close();
     },

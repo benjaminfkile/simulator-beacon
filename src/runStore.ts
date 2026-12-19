@@ -50,9 +50,26 @@ export interface RunProgress {
   lastFixAt: string | null;
 }
 
+export interface StateCounts {
+  stateReads: number;
+  stateWrites: number;
+}
+
 export interface Db {
   init(): Promise<void>;
+  // The worker's read: answers from the node's copy and reloads it only when
+  // it is stale (markStale below) or there is none.
   read(): Promise<SimRun>;
+  // The control routes' read: as `read`, and also reloads a copy older than
+  // 1000 ms.
+  readFresh(): Promise<SimRun>;
+  // The copy may be behind the document (a hub hint, a newer heartbeat
+  // `stateVersion`, a worker that just started): the next read reloads.
+  markStale(): void;
+  // The document version the node's copy holds, null before the first read.
+  version(): number | null;
+  // The state document reads and writes this node made since it started.
+  stats(): StateCounts;
   update(patch: SimRunUpdate): Promise<SimRun>;
   // Write the leader's state and, in the same write, its progress (above).
   writeLeaderState(state: Record<string, unknown>, progress?: RunProgress): Promise<void>;

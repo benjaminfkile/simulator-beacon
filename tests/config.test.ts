@@ -8,6 +8,7 @@ const base = {
   SIM_BEACON_KEY: "wbk_abcdef",
   SIM_HUB_URL: "wss://gateway.example.com/hub",
   SIM_INGEST_CHANNEL: "simulator-beacon-dev:ingest",
+  SIM_CONTROL_CHANNEL: "simulator-beacon-dev:control",
   SIM_GATEWAY_INTERNAL_URL: "http://172.17.0.1:8080",
   SIM_COGNITO_ISSUER: "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_abc",
   SIM_COGNITO_CLIENT_IDS: "1abc,2def",
@@ -26,6 +27,18 @@ describe("loadConfig", () => {
     expect(c.cognitoClientIds).toEqual(["1abc", "2def"]);
     expect(c.corsOrigins).toEqual(["http://localhost:5175", "https://sim.example.com"]);
     expect(c.adminGroup).toBe("admin");
+    expect(c.controlChannel).toBe("simulator-beacon-dev:control");
+  });
+
+  it("requires SIM_CONTROL_CHANNEL and validates it like the ingest channel", () => {
+    const { SIM_CONTROL_CHANNEL: _omit, ...rest } = base;
+    expect(() => loadConfig({ ...rest })).toThrowError(/SIM_CONTROL_CHANNEL/);
+    expect(() => loadConfig({ ...base, SIM_CONTROL_CHANNEL: "  " })).toThrowError(
+      /SIM_CONTROL_CHANNEL/,
+    );
+    expect(() => loadConfig({ ...base, SIM_CONTROL_CHANNEL: "no-colon" })).toThrowError(
+      /SIM_CONTROL_CHANNEL/,
+    );
   });
 
   it("fails fast on missing keys, listing only the names", () => {
