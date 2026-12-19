@@ -136,4 +136,24 @@ describe("api client", () => {
       code: "http_500",
     });
   });
+
+  it("fetches the flight by year or by routeId, and the recordings list", async () => {
+    const { impl, calls } = makeFetchStub(async () => jsonResponse({ items: [] }));
+    const api = createApiClient({ baseUrl: "https://example.test", getIdToken: () => "T", fetchImpl: impl });
+    await api.getFlight({ year: 2025 });
+    await api.getFlight({ routeId: 8 });
+    await api.getRecordings();
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://example.test/control/flight?year=2025",
+      "https://example.test/control/flight?routeId=8",
+      "https://example.test/control/recordings",
+    ]);
+  });
+
+  it("sends { routeId, speed } to POST /control/start for a recording", async () => {
+    const { impl, calls } = makeFetchStub(async () => jsonResponse(STATE_FIXTURE));
+    const api = createApiClient({ baseUrl: "https://example.test", getIdToken: () => "T", fetchImpl: impl });
+    await api.start({ routeId: 8, speed: 20 });
+    expect(JSON.parse(calls[0]!.init.body as string)).toEqual({ routeId: 8, speed: 20 });
+  });
 });

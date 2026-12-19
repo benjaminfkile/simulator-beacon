@@ -1,7 +1,10 @@
 // The WMSFO API calls the simulator needs (simulator-beacon.md 4):
 // GET /admin/events lists the years' events; GET /admin/events/{id}/locations
 // with publishedOnly=true&limit=500 following nextCursor returns the recorded
-// fixes for a year. Both carry Authorization: Bearer <SIM_API_KEY>.
+// fixes for a year; GET /admin/routes lists the flight recordings. These carry
+// Authorization: Bearer <SIM_API_KEY>. A recording's points are a plain GET of
+// the route's public `url` on the CDN (contracts 1.4), which never carries the
+// key.
 //
 // The API answers with the shared contracts' error shape; on a non-2xx the
 // caller sees an ApiError with the code and message so the run row can go to
@@ -30,6 +33,25 @@ export interface LocationRow {
   accuracyM: number | null;
 }
 
+export interface RouteItem {
+  id: number;
+  name: string;
+  pointCount: number;
+  url: string;
+  createdAt: string;
+}
+
+export interface RoutePoint {
+  lat: number;
+  lng: number;
+  recordedAt: string | null;
+}
+
+export interface RouteObject {
+  name: string;
+  points: RoutePoint[];
+}
+
 export class ApiError extends Error {
   constructor(
     public readonly status: number | null,
@@ -46,12 +68,18 @@ export interface FlightsApiOptions {
   apiKey: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  // The timeout of the route object fetch on the CDN. Default 10 s.
+  routeTimeoutMs?: number;
   pageLimit?: number;
 }
 
 export interface FlightsApi {
   listEvents(): Promise<EventItem[]>;
   listPublishedLocations(eventId: number): Promise<LocationRow[]>;
+  listRoutes(): Promise<RouteItem[]>;
+  // The route object at `url`: `{ schemaVersion: 1, name, points }`. Any other
+  // body throws an ApiError with code `invalid_route_object`.
+  fetchRoutePoints(url: string): Promise<RouteObject>;
 }
 
 async function callJson(
@@ -146,9 +174,46 @@ function locationFromRow(r: unknown): LocationRow | null {
   };
 }
 
+function routeFromRow(r: unknown): RouteItem | null {
+  if (!r || typeof r !== "object") return null;
+  const o = r as Record<string, unknown>;
+  const id = numOrNull(o.id);
+  if (id == null || typeof o.url !== "string") return null;
+  return {
+    id,
+    name: typeof o.name === "string" ? o.name : "",
+    pointCount: num(o.pointCount),
+    url: o.url,
+    createdAt: typeof o.createdAt === "string" ? o.createdAt : "",
+  };
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+// The route object of contracts 1.4, or null when the body is anything else.
+export function parseRouteObject(body: unknown): RouteObject | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const o = body as Record<string, unknown>;
+  if (o.schemaVersion !== 1 || typeof o.name !== "string" || !Array.isArray(o.points)) {
+    return null;
+  }
+  const points: RoutePoint[] = [];
+  for (const p of o.points) {
+    if (!p || typeof p !== "object") return null;
+    const q = p as Record<string, unknown>;
+    if (!isFiniteNumber(q.lat) || !isFiniteNumber(q.lng)) return null;
+    if (q.recordedAt !== null && typeof q.recordedAt !== "string") return null;
+    points.push({ lat: q.lat, lng: q.lng, recordedAt: q.recordedAt });
+  }
+  return { name: o.name, points };
+}
+
 export function createFlightsApi(opts: FlightsApiOptions): FlightsApi {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 15_000;
+  const routeTimeoutMs = opts.routeTimeoutMs ?? 10_000;
   const pageLimit = opts.pageLimit ?? 500;
   const base = opts.apiBaseUrl.replace(/\/$/, "");
   const headers = {
@@ -219,5 +284,59 @@ export function createFlightsApi(opts: FlightsApiOptions): FlightsApi {
     return out;
   }
 
-  return { listEvents, listPublishedLocations };
+  async function listRoutes(): Promise<RouteItem[]> {
+    const body = await get(`${base}/admin/routes`);
+    const items = (body && typeof body === "object"
+      ? (body as { items?: unknown }).items
+      : null) as unknown;
+    if (!Array.isArray(items)) return [];
+    const out: RouteItem[] = [];
+    for (const it of items) {
+      const r = routeFromRow(it);
+      if (r) out.push(r);
+    }
+    return out;
+  }
+
+  // The object is public on the CDN: no Authorization header, and the body is
+  // read as text and parsed whatever its content type.
+  async function fetchRoutePoints(url: string): Promise<RouteObject> {
+    const controller = new AbortController();
+    const to = setTimeout(() => controller.abort(), routeTimeoutMs);
+    let status: number;
+    let text: string;
+    try {
+      const res = await fetchImpl(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+      status = res.status;
+      text = await res.text();
+    } catch (err) {
+      throw new ApiError(
+        null,
+        null,
+        `network error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      clearTimeout(to);
+    }
+    if (status < 200 || status >= 300) {
+      throw new ApiError(status, null, `http_${status}: route object fetch failed`);
+    }
+    let body: unknown = null;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+    const parsed = parseRouteObject(body);
+    if (!parsed) {
+      throw new ApiError(status, "invalid_route_object", "invalid_route_object: not a route object");
+    }
+    return parsed;
+  }
+
+  return { listEvents, listPublishedLocations, listRoutes, fetchRoutePoints };
 }

@@ -3,7 +3,13 @@
 // published locations is omitted; `pointCount` is the true count.
 
 import { describe, expect, it } from "vitest";
-import type { EventItem, FlightsApi, LocationRow } from "../src/flights/api.js";
+import type {
+  EventItem,
+  FlightsApi,
+  LocationRow,
+  RouteItem,
+  RouteObject,
+} from "../src/flights/api.js";
 import { createFlightsCache } from "../src/flights/cache.js";
 
 function makePoints(n: number, startSeq = 1): LocationRow[] {
@@ -27,15 +33,28 @@ function makePoints(n: number, startSeq = 1): LocationRow[] {
 interface FakeApi extends FlightsApi {
   listEventsCalls: number;
   locationCallsByEvent: Map<number, number>;
+  routeFetches: string[];
 }
 
 function makeApi(
   events: EventItem[],
   locations: Map<number, LocationRow[]>,
+  routes: RouteItem[] = [],
+  objects: Map<string, RouteObject> = new Map(),
 ): FakeApi {
   let listEventsCalls = 0;
   const locationCallsByEvent = new Map<number, number>();
+  const routeFetches: string[] = [];
   const api: FlightsApi = {
+    async listRoutes() {
+      return routes.slice();
+    },
+    async fetchRoutePoints(url: string) {
+      routeFetches.push(url);
+      const o = objects.get(url);
+      if (!o) throw new Error(`no object at ${url}`);
+      return { name: o.name, points: o.points.map((p) => ({ ...p })) };
+    },
     async listEvents() {
       listEventsCalls += 1;
       return events.slice();
@@ -54,6 +73,7 @@ function makeApi(
       get: () => locationCallsByEvent,
       enumerable: true,
     },
+    routeFetches: { get: () => routeFetches, enumerable: true },
   });
 }
 
@@ -373,5 +393,145 @@ describe("flights cache (simulator-beacon.md 4)", () => {
     for (let i = 1; i < loaded.points.length; i++) {
       expect(loaded.series.points[i]!.speedMps).toBe(loaded.points[i]!.speedMps);
     }
+  });
+});
+
+// Recordings: route objects in Missoula coordinates, about 13.6 m a second
+// north-west, with no speeds and no headings.
+function routeObject(n: number, name = "2026-prod-beacon-red-nose"): RouteObject {
+  const base = Date.parse("2026-12-22T01:00:00.000Z");
+  return {
+    name,
+    points: Array.from({ length: n }, (_, i) => ({
+      lat: 46.8721 + i * 0.0001,
+      lng: -114.0012 - i * 0.0001,
+      recordedAt: new Date(base + i * 1000).toISOString(),
+    })),
+  };
+}
+
+function route(id: number, createdAt: string, name = `route ${id}`): RouteItem {
+  return {
+    id,
+    name,
+    pointCount: 6,
+    url: `https://cdn.example.com/routes/${id}.json`,
+    createdAt,
+  };
+}
+
+describe("flights cache recordings (simulator-beacon.md 4)", () => {
+  it("lists the recordings newest first", async () => {
+    const routes = [
+      route(1, "2026-12-19T10:00:00.000Z"),
+      route(3, "2026-12-19T12:00:00.000Z"),
+      route(2, "2026-12-19T11:00:00.000Z"),
+    ];
+    const cache = createFlightsCache({ api: makeApi([], new Map(), routes) });
+    const items = await cache.listRecordings();
+    expect(items.map((r) => r.routeId)).toEqual([3, 2, 1]);
+    expect(items[0]).toEqual({
+      routeId: 3,
+      name: "route 3",
+      pointCount: 6,
+      createdAt: "2026-12-19T12:00:00.000Z",
+    });
+  });
+
+  it("a recording's rows carry filled headings and speeds in array order", async () => {
+    const r = route(5, "2026-12-19T10:00:00.000Z", "2026-prod-beacon-red-nose");
+    const api = makeApi([], new Map(), [r], new Map([[r.url, routeObject(6)]]));
+    const cache = createFlightsCache({ api });
+    const loaded = await cache.loadRecording(5);
+    expect(loaded.routeId).toBe(5);
+    expect(loaded.name).toBe("2026-prod-beacon-red-nose");
+    expect(loaded.points.map((p) => p.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(loaded.points[0]!.lat).toBeCloseTo(46.8721, 6);
+    for (const p of loaded.points) {
+      expect(p.altitudeM).toBeNull();
+      expect(p.accuracyM).toBeNull();
+      expect(p.headingDeg!).toBeGreaterThan(270);
+      expect(p.headingDeg!).toBeLessThan(360);
+      expect(p.speedMps!).toBeGreaterThan(12);
+      expect(p.speedMps!).toBeLessThan(15);
+    }
+    expect(loaded.series.speedSource).toBe("derived");
+    expect(loaded.series.hasAltitude).toBe(false);
+    expect(loaded.series.pointCount).toBe(6);
+    for (let i = 1; i < loaded.points.length; i++) {
+      expect(loaded.series.points[i]!.speedMps).toBe(loaded.points[i]!.speedMps);
+    }
+  });
+
+  it("caches a loaded recording once and never refetches the object", async () => {
+    const r = route(5, "2026-12-19T10:00:00.000Z");
+    const api = makeApi([], new Map(), [r], new Map([[r.url, routeObject(4)]]));
+    const cache = createFlightsCache({ api });
+    const first = await cache.getOrLoadRecording(5);
+    const second = await cache.loadRecording(5);
+    const third = await cache.getOrLoadRecording(5);
+    expect(second).toBe(first);
+    expect(third).toBe(first);
+    expect(api.routeFetches).toEqual([r.url]);
+    expect(cache.hasRecording).toBeDefined();
+    expect(cache.getCachedRecording(5)).toBe(first);
+    expect(cache.cachedRecordings()).toEqual([5]);
+  });
+
+  it("an id not in the list throws unknown_recording", async () => {
+    const cache = createFlightsCache({
+      api: makeApi([], new Map(), [route(5, "2026-12-19T10:00:00.000Z")]),
+    });
+    await expect(cache.loadRecording(9)).rejects.toMatchObject({ code: "unknown_recording" });
+    await expect(cache.getOrLoadRecording(9)).rejects.toMatchObject({
+      code: "unknown_recording",
+    });
+  });
+
+  it("a point without a time throws recording_not_timed", async () => {
+    const r = route(5, "2026-12-19T10:00:00.000Z");
+    const object = routeObject(4);
+    object.points[2]!.recordedAt = null;
+    const cache = createFlightsCache({
+      api: makeApi([], new Map(), [r], new Map([[r.url, object]])),
+    });
+    await expect(cache.loadRecording(5)).rejects.toMatchObject({
+      code: "recording_not_timed",
+      message: "recording has points without a time",
+    });
+    expect(cache.getCachedRecording(5)).toBeUndefined();
+  });
+
+  it("a recording of one point throws recording_not_timed", async () => {
+    const r = route(5, "2026-12-19T10:00:00.000Z");
+    const cache = createFlightsCache({
+      api: makeApi([], new Map(), [r], new Map([[r.url, routeObject(1)]])),
+    });
+    await expect(cache.getOrLoadRecording(5)).rejects.toMatchObject({
+      code: "recording_not_timed",
+      message: "recording has points without a time",
+    });
+  });
+
+  it("a route id the list no longer holds is dropped from the cache", async () => {
+    const r = route(5, "2026-12-19T10:00:00.000Z");
+    const routes = [r];
+    let t = 0;
+    const cache = createFlightsCache({
+      api: makeApi([], new Map(), routes, new Map([[r.url, routeObject(4)]])),
+      now: () => t,
+    });
+    await cache.loadRecording(5);
+    expect(await cache.hasRecording(5)).toBe(true);
+    routes.splice(0, 1);
+    expect(await cache.hasRecording(5)).toBe(false);
+    expect(cache.getCachedRecording(5)).toBeUndefined();
+    expect(cache.cachedRecordings()).toEqual([]);
+    // The listing refreshes once it is older than a minute.
+    routes.push(route(6, "2026-12-19T11:00:00.000Z"));
+    t += 30_000;
+    expect((await cache.listRecordings()).map((x) => x.routeId)).toEqual([]);
+    t += 31_000;
+    expect((await cache.listRecordings()).map((x) => x.routeId)).toEqual([6]);
   });
 });

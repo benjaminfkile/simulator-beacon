@@ -7,6 +7,8 @@ import type {
   ApiErrorBody,
   ControlState,
   FlightSeries,
+  FlightSource,
+  RecordingsResponse,
   Speed,
   YearsResponse,
 } from "./types.js";
@@ -46,6 +48,7 @@ async function parseError(res: Response): Promise<ApiError> {
 
 export interface RunPatch {
   year?: number;
+  routeId?: number;
   speed?: Speed;
   loop?: boolean;
   index?: number;
@@ -54,8 +57,9 @@ export interface RunPatch {
 export interface ApiClient {
   getState(): Promise<ControlState>;
   getYears(): Promise<YearsResponse>;
-  getFlight(year: number): Promise<FlightSeries>;
-  start(body: { year: number; speed: Speed }): Promise<ControlState>;
+  getRecordings(): Promise<RecordingsResponse>;
+  getFlight(source: FlightSource): Promise<FlightSeries>;
+  start(body: FlightSource & { speed: Speed }): Promise<ControlState>;
   stop(): Promise<ControlState>;
   restart(): Promise<ControlState>;
   patchRun(body: RunPatch): Promise<ControlState>;
@@ -87,8 +91,14 @@ export function createApiClient(opts: ApiClientOptions): ApiClient {
   return {
     getState: () => req<ControlState>("GET", "/control/state"),
     getYears: () => req<YearsResponse>("GET", "/control/years"),
-    getFlight: (year) =>
-      req<FlightSeries>("GET", `/control/flight?year=${encodeURIComponent(String(year))}`),
+    getRecordings: () => req<RecordingsResponse>("GET", "/control/recordings"),
+    getFlight: (source) =>
+      req<FlightSeries>(
+        "GET",
+        "year" in source
+          ? `/control/flight?year=${encodeURIComponent(String(source.year))}`
+          : `/control/flight?routeId=${encodeURIComponent(String(source.routeId))}`,
+      ),
     start: (body) => req<ControlState>("POST", "/control/start", body),
     stop: () => req<ControlState>("POST", "/control/stop"),
     restart: () => req<ControlState>("POST", "/control/restart"),

@@ -1,15 +1,21 @@
 import { useEffect, useState } from "react";
 import styles from "./App.module.css";
 import { Timeline } from "./Timeline.js";
-import type { ControlState, FlightSeries, Speed, YearItem } from "./types.js";
+import type { ControlState, FlightSeries, RecordingItem, SimRun, Speed, YearItem } from "./types.js";
 
 export interface StateCardProps {
   state: ControlState | null;
   years: YearItem[];
+  recordings: RecordingItem[];
+  // GET /control/recordings failed: the recording dropdown is disabled.
+  recordingsUnavailable: boolean;
+  // The two dropdowns; "" is None. At most one is chosen.
   selectedYear: number | "";
+  selectedRouteId: number | "";
   selectedSpeed: Speed;
   selectedLoop: boolean;
   onYearChange: (v: number | "") => void;
+  onRecordingChange: (v: number | "") => void;
   onSpeedChange: (v: Speed) => void;
   onLoopChange: (v: boolean) => void;
   onStart: () => void;
@@ -31,6 +37,18 @@ function formatDuration(ms: number): string {
   const ss = s % 60;
   const pad = (n: number): string => String(n).padStart(2, "0");
   return hh > 0 ? `${hh}:${pad(mm)}:${pad(ss)}` : `${pad(mm)}:${pad(ss)}`;
+}
+
+// The run line's Source cell: `Year 2025`, `Recording <name>` (the id when
+// the name is not in the list), or `none`.
+export function sourceLabel(run: SimRun | null, recordings: RecordingItem[]): string {
+  if (run == null) return "none";
+  if (run.year != null) return `Year ${run.year}`;
+  if (run.routeId != null) {
+    const item = recordings.find((r) => r.routeId === run.routeId);
+    return `Recording ${item ? item.name : run.routeId}`;
+  }
+  return "none";
 }
 
 function socketPillClass(state: string | null | undefined): string {
@@ -64,10 +82,14 @@ export function StateCard(props: StateCardProps) {
   const {
     state,
     years,
+    recordings,
+    recordingsUnavailable,
     selectedYear,
+    selectedRouteId,
     selectedSpeed,
     selectedLoop,
     onYearChange,
+    onRecordingChange,
     onSpeedChange,
     onLoopChange,
     onStart,
@@ -96,29 +118,30 @@ export function StateCard(props: StateCardProps) {
   const startedMs = run?.startedAt ? Date.parse(run.startedAt) : NaN;
   const elapsedMs = Number.isFinite(startedMs) ? now - startedMs : NaN;
 
-  // Start reads "Resume" when the run is stopped mid-recording for the year
-  // the operator has selected (the row's index is inside the recording but
-  // not yet the last point). Otherwise it reads "Start" (simulator-beacon.md
-  // 5). Restart is unchanged; Stop always reads "Pause".
+  // Whether the run's source is the one chosen in the dropdowns.
+  const runIsSelected =
+    run != null &&
+    ((typeof selectedYear === "number" && run.year === selectedYear) ||
+      (typeof selectedRouteId === "number" && run.routeId === selectedRouteId));
+
+  // Start reads "Resume" when the run is stopped mid-recording for the source
+  // the operator has selected (the row's index is inside the flight but not
+  // yet the last point). Otherwise it reads "Start" (simulator-beacon.md 5).
+  // Restart is unchanged; Stop always reads "Pause".
   const startResumes =
     run != null &&
     run.status === "stopped" &&
-    typeof selectedYear === "number" &&
-    run.year === selectedYear &&
+    runIsSelected &&
     run.index > 0 &&
     run.total > 0 &&
     run.index < run.total;
   const startLabel = startResumes ? "Resume" : "Start";
   const startBusyLabel = startResumes ? "Resuming…" : "Starting…";
 
-  // The chart's playhead only makes sense when the run's year matches the
-  // selection and the run has a total: elsewhere the year on the row and the
-  // year in the chart do not line up.
-  const showPlayhead =
-    run != null &&
-    typeof selectedYear === "number" &&
-    run.year === selectedYear &&
-    run.total > 0;
+  // The chart's playhead only makes sense when the run's source matches the
+  // selection and the run has a total: elsewhere the flight on the row and
+  // the flight in the chart do not line up.
+  const showPlayhead = run != null && runIsSelected && run.total > 0;
 
   return (
     <section
@@ -197,9 +220,9 @@ export function StateCard(props: StateCardProps) {
               >{` cycle ${run.cycles}`}</span>
             ) : null}
           </dd>
-          <dt className={styles.label}>Year</dt>
-          <dd className={styles.value} data-testid="run-year">
-            {run?.year ?? "none"}
+          <dt className={styles.label}>Source</dt>
+          <dd className={styles.value} data-testid="run-source">
+            {sourceLabel(run, recordings)}
           </dd>
           <dt className={styles.label}>Speed</dt>
           <dd className={styles.value} data-testid="run-speed">
@@ -251,14 +274,43 @@ export function StateCard(props: StateCardProps) {
                 const v = e.target.value;
                 onYearChange(v === "" ? "" : Number(v));
               }}
-              disabled={years.length === 0}
             >
-              {years.length === 0 ? <option value="">No years</option> : null}
+              <option value="">None</option>
               {years.map((y) => (
                 <option key={y.year} value={String(y.year)}>
                   {y.year} {y.name} ({y.pointCount} points)
                 </option>
               ))}
+            </select>
+          </label>
+          <label className={styles.controlField}>
+            <span className={styles.controlLabel}>Recording</span>
+            <select
+              className={styles.select}
+              data-testid="recording-select"
+              value={
+                recordingsUnavailable || selectedRouteId === ""
+                  ? ""
+                  : String(selectedRouteId)
+              }
+              onChange={(e) => {
+                const v = e.target.value;
+                onRecordingChange(v === "" ? "" : Number(v));
+              }}
+              disabled={recordingsUnavailable}
+            >
+              {recordingsUnavailable ? (
+                <option value="">Recordings unavailable</option>
+              ) : (
+                <>
+                  <option value="">None</option>
+                  {recordings.map((r) => (
+                    <option key={r.routeId} value={String(r.routeId)}>
+                      {r.name} ({r.pointCount} points)
+                    </option>
+                  ))}
+                </>
+              )}
             </select>
           </label>
           <label className={styles.controlField}>
@@ -296,7 +348,7 @@ export function StateCard(props: StateCardProps) {
             className={`${styles.button} ${styles.buttonPrimary}`}
             data-testid="btn-start"
             onClick={onStart}
-            disabled={busy !== "" || selectedYear === ""}
+            disabled={busy !== "" || (selectedYear === "" && selectedRouteId === "")}
           >
             {busy === "start" ? startBusyLabel : startLabel}
           </button>

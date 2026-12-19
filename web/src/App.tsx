@@ -4,7 +4,14 @@ import styles from "./App.module.css";
 import { loadWebConfig } from "./config.js";
 import { ADMIN_GROUP, createUserManager, snapshotFromUser, type SessionSnapshot } from "./auth.js";
 import { ApiError, createApiClient, type ApiClient } from "./api.js";
-import type { ControlState, FlightSeries, YearItem, Speed } from "./types.js";
+import type {
+  ControlState,
+  FlightSeries,
+  FlightSource,
+  RecordingItem,
+  YearItem,
+  Speed,
+} from "./types.js";
 import { ConfigurationNotice } from "./ConfigurationNotice.js";
 import { StateCard } from "./StateCard.js";
 
@@ -203,23 +210,38 @@ interface ControlPanelProps {
 
 const SPEED_OPTIONS: readonly Speed[] = [1, 2, 5, 10, 20, 60] as const;
 
+// The key the flight series is kept under: `year:2025` or `recording:8`.
+function flightKey(source: FlightSource): string {
+  return "year" in source ? `year:${source.year}` : `recording:${source.routeId}`;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export function ControlPanel(props: ControlPanelProps) {
   const { api } = props;
   const [state, setState] = useState<ControlState | null>(null);
   const [years, setYears] = useState<YearItem[]>([]);
+  const [yearsLoaded, setYearsLoaded] = useState<boolean>(false);
+  const [recordings, setRecordings] = useState<RecordingItem[]>([]);
+  const [recordingsUnavailable, setRecordingsUnavailable] = useState<boolean>(false);
+  const [stateFailed, setStateFailed] = useState<boolean>(false);
+  // The two dropdowns: a year or a recording, at most one chosen ("" is None).
   const [selectedYear, setSelectedYear] = useState<number | "">("");
+  const [selectedRouteId, setSelectedRouteId] = useState<number | "">("");
   const [selectedSpeed, setSelectedSpeed] = useState<Speed>(1);
   const [selectedLoop, setSelectedLoop] = useState<boolean>(true);
   const [errorLine, setErrorLine] = useState<string | null>(null);
   const [busy, setBusy] = useState<"" | "start" | "stop" | "restart">("");
   // The flight series is fetched from GET /control/flight for the selected
-  // year and kept per-year so a year toggle does not refetch the same set.
-  const flightCacheRef = useRef<Map<number, FlightSeries>>(new Map());
+  // source and kept per source so a toggle does not refetch the same set.
+  const flightCacheRef = useRef<Map<string, FlightSeries>>(new Map());
   const [flight, setFlight] = useState<FlightSeries | null>(null);
   const [flightError, setFlightError] = useState<string | null>(null);
   // The selects and the switch are seeded once from the row (or the years
   // list) and then belong to the operator: a poll never overwrites a choice.
-  const yearSeededRef = useRef<boolean>(false);
+  const sourceSeededRef = useRef<boolean>(false);
   const speedSeededRef = useRef<boolean>(false);
   const loopSeededRef = useRef<boolean>(false);
 
@@ -227,10 +249,6 @@ export function ControlPanel(props: ControlPanelProps) {
     try {
       const next = await api.getState();
       setState(next);
-      if (!yearSeededRef.current && next.run.year != null) {
-        yearSeededRef.current = true;
-        setSelectedYear(next.run.year);
-      }
       if (
         !speedSeededRef.current &&
         next.run.speed != null &&
@@ -244,6 +262,7 @@ export function ControlPanel(props: ControlPanelProps) {
         setSelectedLoop(next.run.loop);
       }
     } catch (err) {
+      setStateFailed(true);
       // Polling errors are shown once but not stacked; they auto-clear on the
       // next successful poll.
       if (err instanceof ApiError) {
@@ -261,20 +280,69 @@ export function ControlPanel(props: ControlPanelProps) {
         const res = await api.getYears();
         if (cancelled) return;
         setYears(res.items);
-        if (res.items.length > 0 && !yearSeededRef.current) {
-          yearSeededRef.current = true;
-          setSelectedYear(res.items[0]!.year);
-        }
       } catch (err) {
         if (cancelled) return;
-        setErrorLine(err instanceof Error ? err.message : String(err));
+        setErrorLine(errorMessage(err));
+      } finally {
+        if (!cancelled) setYearsLoaded(true);
+      }
+    }
+    // A failed recordings list disables the recording dropdown and leaves the
+    // years as they are.
+    async function loadRecordings(): Promise<void> {
+      try {
+        const res = await api.getRecordings();
+        if (cancelled) return;
+        setRecordings(res.items);
+        setRecordingsUnavailable(false);
+      } catch (err) {
+        if (cancelled) return;
+        setRecordingsUnavailable(true);
+        setErrorLine(errorMessage(err));
       }
     }
     void loadYears();
+    void loadRecordings();
     return () => {
       cancelled = true;
     };
   }, [api]);
+
+  // Seed the two dropdowns once: from the run's source when it has one, else
+  // the newest year (once the years have arrived).
+  useEffect(() => {
+    if (sourceSeededRef.current) return;
+    const run = state?.run ?? null;
+    if (run && run.year != null) {
+      sourceSeededRef.current = true;
+      setSelectedYear(run.year);
+      setSelectedRouteId("");
+      return;
+    }
+    if (run && run.routeId != null) {
+      sourceSeededRef.current = true;
+      setSelectedRouteId(run.routeId);
+      setSelectedYear("");
+      return;
+    }
+    if (run == null && !stateFailed) return;
+    if (years.length > 0) {
+      sourceSeededRef.current = true;
+      setSelectedYear(years[0]!.year);
+    } else if (yearsLoaded) {
+      sourceSeededRef.current = true;
+    }
+  }, [state, stateFailed, years, yearsLoaded]);
+
+  const selectedSource = useMemo<FlightSource | null>(
+    () =>
+      selectedYear !== ""
+        ? { year: selectedYear }
+        : selectedRouteId !== ""
+          ? { routeId: selectedRouteId }
+          : null,
+    [selectedYear, selectedRouteId],
+  );
 
   // Poll GET /control/state every second while the page is visible
   // (simulator-beacon.md 5).
@@ -302,11 +370,11 @@ export function ControlPanel(props: ControlPanelProps) {
   }, [refreshState]);
 
   const onStart = useCallback(async (): Promise<void> => {
-    if (selectedYear === "") return;
+    if (selectedSource == null) return;
     setErrorLine(null);
     setBusy("start");
     try {
-      const next = await api.start({ year: selectedYear, speed: selectedSpeed });
+      const next = await api.start({ ...selectedSource, speed: selectedSpeed });
       setState(next);
     } catch (err) {
       if (err instanceof ApiError) {
@@ -317,7 +385,7 @@ export function ControlPanel(props: ControlPanelProps) {
     } finally {
       setBusy("");
     }
-  }, [api, selectedYear, selectedSpeed]);
+  }, [api, selectedSource, selectedSpeed]);
 
   const onStop = useCallback(async (): Promise<void> => {
     setErrorLine(null);
@@ -358,7 +426,13 @@ export function ControlPanel(props: ControlPanelProps) {
   // effect (simulator-beacon.md 5); while stopped the choice is what Start
   // will use, the PATCH still lands so the row stays in sync.
   const patchRun = useCallback(
-    async (body: { year?: number; speed?: Speed; loop?: boolean; index?: number }): Promise<void> => {
+    async (body: {
+      year?: number;
+      routeId?: number;
+      speed?: Speed;
+      loop?: boolean;
+      index?: number;
+    }): Promise<void> => {
       try {
         const next = await api.patchRun(body);
         setState(next);
@@ -373,11 +447,24 @@ export function ControlPanel(props: ControlPanelProps) {
     [api],
   );
 
+  // Choosing a year sets the recording to None and the reverse, so at most
+  // one is chosen; None in either sends nothing.
   const onYearChangeLive = useCallback(
     (v: number | ""): void => {
       setSelectedYear(v);
       if (v === "") return;
+      setSelectedRouteId("");
       void patchRun({ year: v });
+    },
+    [patchRun],
+  );
+
+  const onRecordingChangeLive = useCallback(
+    (v: number | ""): void => {
+      setSelectedRouteId(v);
+      if (v === "") return;
+      setSelectedYear("");
+      void patchRun({ routeId: v });
     },
     [patchRun],
   );
@@ -398,15 +485,16 @@ export function ControlPanel(props: ControlPanelProps) {
     [patchRun],
   );
 
-  // Fetch the flight series for the selected year, once on load and on every
-  // year change. Cached in memory per year so a re-selection is instant.
+  // Fetch the flight series for the selected source, once on load and on
+  // every change. Cached in memory per source so a re-selection is instant.
   useEffect(() => {
-    if (selectedYear === "") {
+    if (selectedSource == null) {
       setFlight(null);
       setFlightError(null);
       return;
     }
-    const cached = flightCacheRef.current.get(selectedYear);
+    const key = flightKey(selectedSource);
+    const cached = flightCacheRef.current.get(key);
     if (cached) {
       setFlight(cached);
       setFlightError(null);
@@ -417,9 +505,9 @@ export function ControlPanel(props: ControlPanelProps) {
     setFlightError(null);
     (async (): Promise<void> => {
       try {
-        const res = await api.getFlight(selectedYear);
+        const res = await api.getFlight(selectedSource);
         if (cancelled) return;
-        flightCacheRef.current.set(selectedYear, res);
+        flightCacheRef.current.set(key, res);
         setFlight(res);
       } catch (err) {
         if (cancelled) return;
@@ -436,7 +524,7 @@ export function ControlPanel(props: ControlPanelProps) {
     return () => {
       cancelled = true;
     };
-  }, [api, selectedYear]);
+  }, [api, selectedSource]);
 
   const onSeek = useCallback(
     (index: number): void => {
@@ -449,10 +537,14 @@ export function ControlPanel(props: ControlPanelProps) {
     <StateCard
       state={state}
       years={years}
+      recordings={recordings}
+      recordingsUnavailable={recordingsUnavailable}
       selectedYear={selectedYear}
+      selectedRouteId={selectedRouteId}
       selectedSpeed={selectedSpeed}
       selectedLoop={selectedLoop}
       onYearChange={onYearChangeLive}
+      onRecordingChange={onRecordingChangeLive}
       onSpeedChange={onSpeedChangeLive}
       onLoopChange={onLoopChangeLive}
       onStart={onStart}

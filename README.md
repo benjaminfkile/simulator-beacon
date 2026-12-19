@@ -1,6 +1,6 @@
 # simulator-beacon
 
-The WMSFO v2 simulator beacon: an enrolled beacon that replays a past year's recorded flight at a chosen speed so a dev event set live shows a whole flight on the tracker. A Node and TypeScript service on the fleet behind the gateway, plus a one-page control site on Vercel that signs in through the admin Cognito pool. The service has no database: the run (status, year, speed, index, the leader's state) lives in this beacon's state document, which the WMSFO API keeps per beacon and `beacon-library` reads and writes, so the leader and the followers share it and a new leader resumes within about a second of the last fix.
+The WMSFO v2 simulator beacon: an enrolled beacon that replays a past year's recorded flight or a flight recording at a chosen speed so a dev event set live shows a whole flight on the tracker. A Node and TypeScript service on the fleet behind the gateway, plus a one-page control site on Vercel that signs in through the admin Cognito pool. The service has no database: the run (status, year or recording, speed, index, the leader's state) lives in this beacon's state document, which the WMSFO API keeps per beacon and `beacon-library` reads and writes, so the leader and the followers share it and a new leader resumes within about a second of the last fix.
 
 Read `docs/` before touching anything:
 
